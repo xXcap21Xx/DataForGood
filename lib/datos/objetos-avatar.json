@@ -1,0 +1,170 @@
+{
+  "_comentario": "Objetos del avatar (decisiones del 28 y 29 nov 2026, claude/decisiones-avatar-unico-2026-11-28.md). La clave es la misma que usan las capas de recursos/avatar/. origen «rango»: se entrega al alcanzar ese rango; «sorpresa»: exclusivo de la misión sorpresa (pendiente). Los objetos de la ranura «mano» se pueden llevar colgados o en la mano.",
+  "objetos": [
+    {
+      "clave": "camara",
+      "nombre": "Cámara",
+      "ranura": "cuello",
+      "origen": "rango",
+      "rango": 2
+    },
+    {
+      "clave": "buho",
+      "nombre": "Búho",
+      "ranura": "compania",
+      "origen": "rango",
+      "rango": 3
+    },
+    {
+      "clave": "gorra",
+      "nombre": "Gorra de campo",
+      "ranura": "cabeza",
+      "origen": "rango",
+      "rango": 4
+    },
+    {
+      "clave": "bandolera",
+      "nombre": "Bandolera de documentos",
+      "ranura": "espalda",
+      "origen": "rango",
+      "rango": 6
+    },
+    {
+      "clave": "tortuga",
+      "nombre": "Tortuga",
+      "ranura": "compania",
+      "origen": "rango",
+      "rango": 7
+    },
+    {
+      "clave": "brujula",
+      "nombre": "Brújula",
+      "ranura": "mano",
+      "origen": "rango",
+      "rango": 8
+    },
+    {
+      "clave": "panuelo",
+      "nombre": "Pañuelo",
+      "ranura": "cuello",
+      "origen": "rango",
+      "rango": 10
+    },
+    {
+      "clave": "perro",
+      "nombre": "Perro",
+      "ranura": "compania",
+      "origen": "rango",
+      "rango": 11
+    },
+    {
+      "clave": "mochila",
+      "nombre": "Mochila de campo",
+      "ranura": "espalda",
+      "origen": "rango",
+      "rango": 12
+    },
+    {
+      "clave": "catalejo",
+      "nombre": "Catalejo",
+      "ranura": "mano",
+      "origen": "rango",
+      "rango": 14
+    },
+    {
+      "clave": "gato",
+      "nombre": "Gato",
+      "ranura": "compania",
+      "origen": "rango",
+      "rango": 15
+    },
+    {
+      "clave": "sombrero",
+      "nombre": "Sombrero de explorador",
+      "ranura": "cabeza",
+      "origen": "rango",
+      "rango": 16
+    },
+    {
+      "clave": "portaplanos",
+      "nombre": "Portaplanos con mapa",
+      "ranura": "espalda",
+      "origen": "rango",
+      "rango": 18
+    },
+    {
+      "clave": "zorro",
+      "nombre": "Zorro",
+      "ranura": "compania",
+      "origen": "rango",
+      "rango": 19
+    },
+    {
+      "clave": "laurel",
+      "nombre": "Corona de laurel",
+      "ranura": "cabeza",
+      "origen": "rango",
+      "rango": 20
+    },
+    {
+      "clave": "lentes",
+      "nombre": "Lentes",
+      "ranura": "cabeza",
+      "origen": "sorpresa"
+    },
+    {
+      "clave": "audifonos",
+      "nombre": "Audífonos",
+      "ranura": "cabeza",
+      "origen": "sorpresa"
+    },
+    {
+      "clave": "boina",
+      "nombre": "Boina",
+      "ranura": "cabeza",
+      "origen": "sorpresa"
+    },
+    {
+      "clave": "antena",
+      "nombre": "Mochila con antena",
+      "ranura": "espalda",
+      "origen": "sorpresa"
+    },
+    {
+      "clave": "cantimplora",
+      "nombre": "Cantimplora",
+      "ranura": "espalda",
+      "origen": "sorpresa"
+    },
+    {
+      "clave": "carpeta",
+      "nombre": "Carpeta",
+      "ranura": "mano",
+      "origen": "sorpresa"
+    },
+    {
+      "clave": "lupa",
+      "nombre": "Lupa",
+      "ranura": "mano",
+      "origen": "sorpresa"
+    },
+    {
+      "clave": "dron",
+      "nombre": "Dron",
+      "ranura": "compania",
+      "origen": "sorpresa"
+    },
+    {
+      "clave": "colibri",
+      "nombre": "Colibrí",
+      "ranura": "compania",
+      "origen": "sorpresa"
+    },
+    {
+      "clave": "ajolote",
+      "nombre": "Ajolote",
+      "ranura": "compania",
+      "origen": "sorpresa"
+    }
+  ]
+}

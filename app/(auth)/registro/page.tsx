@@ -12,6 +12,7 @@ import PasswordInput from "@/components/ui/PasswordInput";
 import { REGLAS_DE_CONTRASENA } from "@/lib/reglas-contrasena";
 import { BASE_PATH } from "@/lib/base-path";
 import { conDestino } from "@/lib/redireccion";
+import { PASOS_DEL_REGISTRO } from "@/lib/gamificacion/enfoque-activo";
 
 function GoogleLogo() {
   return (
@@ -54,18 +55,17 @@ function RegistroForm() {
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [acceptedTerms, setAcceptedTerms] = useState(false);
-  const [emailTaken, setEmailTaken] = useState(false);
   const [serverError, setServerError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
   const allRulesPass = REGLAS_DE_CONTRASENA.every((r) => r.test(password));
   const passwordsMatch = password.length > 0 && password === confirmPassword;
+  const confirmationMismatch = confirmPassword.length > 0 && password !== confirmPassword;
   const canSubmit = nombre && apellidos && email && allRulesPass && passwordsMatch && acceptedTerms;
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setServerError("");
-    setEmailTaken(false);
 
     if (!canSubmit) {
       return;
@@ -87,18 +87,15 @@ function RegistroForm() {
       });
 
       if (!response.ok) {
+        // Desde el 2026-11-20 un correo que ya tiene cuenta no da error (se ve igual que una cuenta
+        // nueva, para no revelar qué correos tienen cuenta; ver POST /api/usuarios).
         const payload = await response.json().catch(() => ({}));
-        if (response.status === 409) {
-          setEmailTaken(true);
-          setServerError("Ese correo ya está registrado");
-        } else {
-          setServerError(payload.error ?? "No se pudo crear la cuenta");
-        }
+        setServerError(payload.error ?? "No se pudo crear la cuenta");
         return;
       }
 
       router.push(conDestino("/verificar", next));
-    } catch (error) {
+    } catch {
       setServerError("No se pudo conectar con el servicio de usuarios");
     } finally {
       setSubmitting(false);
@@ -106,19 +103,19 @@ function RegistroForm() {
   }
 
   return (
-    <div className="rounded-lg border border-line bg-surface p-8">
+    <div className="rounded-lg border border-system-200 bg-white p-8">
       <div className="mb-2 text-center">
-        <h1 className="text-xl font-extrabold text-ink">Crea tu cuenta</h1>
-        <p className="mt-2 font-mono text-[10.5px] uppercase tracking-wider text-accent">
-          Paso 1 de 4 · Tus datos
+        <h1 className="text-xl font-extrabold text-system-900">Crea tu cuenta</h1>
+        <p className="mt-1 text-[13px] text-system-600">Con tu cuenta puedes aportar a campañas y crear las tuyas.</p>
+        <p className="mt-2 font-mono text-[10.5px] uppercase tracking-wider text-brand-600">
+          {`Paso 1 de ${PASOS_DEL_REGISTRO} · Tus datos`}
         </p>
       </div>
 
       <div className="my-5 flex gap-1.5">
-        <div className="h-1 flex-1 rounded-pill bg-accent" />
-        <div className="h-1 flex-1 rounded-pill bg-line" />
-        <div className="h-1 flex-1 rounded-pill bg-line" />
-        <div className="h-1 flex-1 rounded-pill bg-line" />
+        {Array.from({ length: PASOS_DEL_REGISTRO }, (_, i) => (
+          <div key={i} className={`h-1 flex-1 rounded-pill ${i < 1 ? "bg-brand-600" : "bg-system-200"}`} />
+        ))}
       </div>
 
       <form onSubmit={handleSubmit} className="flex flex-col">
@@ -144,20 +141,12 @@ function RegistroForm() {
           <Input
             type="email"
             value={email}
-            onChange={(e) => {
-              setEmail(e.target.value);
-              // El aviso de correo ya registrado es de este campo: se quita al corregirlo.
-              if (emailTaken) {
-                setEmailTaken(false);
-                setServerError("");
-              }
-            }}
+            onChange={(e) => setEmail(e.target.value)}
             placeholder="carlos@correo.com"
             required
-            className={emailTaken ? "border-danger bg-danger-tint" : ""}
           />
           {serverError && (
-            <p className="mt-1.5 text-[12px] text-danger">{serverError}</p>
+            <p className="mt-1.5 text-[12px] text-error-700">{serverError}</p>
           )}
         </Field>
 
@@ -176,10 +165,19 @@ function RegistroForm() {
             onChange={(e) => setConfirmPassword(e.target.value)}
             placeholder="••••••••"
             required
-            className={
-              confirmPassword.length > 0 && !passwordsMatch ? "border-danger" : ""
-            }
+            aria-describedby={confirmationMismatch ? "registro-error-confirmacion" : undefined}
+            aria-invalid={confirmationMismatch}
+            className={confirmationMismatch ? "border-error-700" : ""}
           />
+          {confirmationMismatch && (
+            <p
+              id="registro-error-confirmacion"
+              className="mt-1.5 text-[12px] text-error-700"
+              aria-live="polite"
+            >
+              Las contraseñas no coinciden.
+            </p>
+          )}
         </Field>
 
         <ul className="mb-4 flex flex-col gap-1.5">
@@ -188,7 +186,7 @@ function RegistroForm() {
             return (
               <li
                 key={rule.label}
-                className={`text-[12.5px] ${pass ? "text-ok" : "text-ink-3"}`}
+                className={`text-[12.5px] ${pass ? "text-success-700" : "text-system-500"}`}
               >
                 {pass ? "✓" : "·"} {rule.label}
               </li>
@@ -196,21 +194,24 @@ function RegistroForm() {
           })}
         </ul>
 
-        <label className="mb-5 flex items-start gap-2.5 text-[12.5px] text-ink-2">
+        <label className="mb-5 flex items-start gap-2.5 text-[12.5px] text-system-600">
           <input
             type="checkbox"
             checked={acceptedTerms}
             onChange={(e) => setAcceptedTerms(e.target.checked)}
             className="mt-0.5"
           />
-          Acepto los{" "}
-          <Link href="#" className="text-accent hover:underline">
-            términos de uso
-          </Link>{" "}
-          y el{" "}
-          <Link href="#" className="text-accent hover:underline">
-            aviso de privacidad
-          </Link>
+          {/* En otra pestaña: así no se pierde lo que ya se escribió en el formulario. */}
+          <span>
+            Acepto los{" "}
+            <Link href="/terminos" target="_blank" rel="noopener" className="text-brand-600 hover:underline">
+              términos de uso
+            </Link>{" "}
+            y el{" "}
+            <Link href="/privacidad" target="_blank" rel="noopener" className="text-brand-600 hover:underline">
+              aviso de privacidad
+            </Link>
+          </span>
         </label>
 
         <Button variant="primary" type="submit" className="w-full" disabled={!canSubmit || submitting}>
@@ -221,7 +222,10 @@ function RegistroForm() {
           variant="secondary"
           type="button"
           className="mt-3 w-full"
+          // Con Google también se crea la cuenta: primero hay que aceptar los términos.
+          disabled={!acceptedTerms}
           onClick={() => {
+            // eslint-disable-next-line @next/next/no-location-assign-relative-destination -- route handler que redirige a Google: hace falta navegación completa, no router.push
             window.location.href = `${BASE_PATH}${conDestino("/api/auth/google", next)}`;
           }}
         >
@@ -230,9 +234,9 @@ function RegistroForm() {
         </Button>
       </form>
 
-      <p className="mt-6 text-center text-[13px] text-ink-2">
+      <p className="mt-6 text-center text-[13px] text-system-600">
         ¿Ya tienes cuenta?{" "}
-        <Link href={conDestino("/entrar", next)} className="font-medium text-accent hover:underline">
+        <Link href={conDestino("/entrar", next)} className="font-medium text-brand-600 hover:underline">
           Inicia sesión
         </Link>
       </p>

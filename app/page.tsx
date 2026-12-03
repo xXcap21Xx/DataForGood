@@ -1,22 +1,39 @@
 // Pantalla / (landing pública). Server Component.
 // Datos: cifras con SQL directo (lib/db.ts) y conjuntos destacados de lib/open-data.ts.
-// Se prerrenderiza (revalidate = 300): el build corre sin BD, por eso las consultas van en try/catch.
+// Se arma en cada visita y se actualiza en vivo (ActualizacionEnVivo, 2026-10-31; antes revalidate = 300). Las
+// consultas van en try/catch: si la BD no responde, las cifras salen en 0 en vez de tumbar la página.
+// Diseño del 2026-11-06 (a pedido del usuario, con kaggle.com como referencia de estructura y estilo): portada
+// centrada con ilustración propia, secciones con etiqueta en mono y mucho aire y tarjetas.
 
 import Link from "next/link";
 import PublicHeader from "@/components/layout/PublicHeader";
 import PublicFooter from "@/components/layout/PublicFooter";
+import ActualizacionEnVivo from "@/components/layout/ActualizacionEnVivo";
 import ButtonLink from "@/components/ui/ButtonLink";
 import ContadorAnimado from "@/components/ui/ContadorAnimado";
-import Card from "@/components/ui/Card";
 import ProgressBar from "@/components/ui/ProgressBar";
-import Tag from "@/components/ui/Tag";
+import { BASE_PATH } from "@/lib/base-path";
+import FranjaDeCampo from "@/components/landing/FranjaDeCampo";
+import TarjetaDeConjunto from "@/components/landing/TarjetaDeConjunto";
+import PalabraRotativa from "@/components/landing/PalabraRotativa";
+import CampanasDestacadas, { type CampanaDePortada } from "@/components/landing/CampanasDestacadas";
+import TarjetaDeCampanaPublica from "@/components/campanas/TarjetaDeCampanaPublica";
+import { buscarCampanasParaExplorar } from "@/lib/campanas/publicas";
 import { retraso } from "@/lib/animaciones";
 import { pool } from "@/lib/db";
+import { activateScheduledCampaigns, calculateCampaignDaysRemaining, finalizeExpiredCampaigns } from "@/lib/campaign-date";
+import { porcentajeDeMeta } from "@/lib/campanas/meta";
+import { sqlDatosPublicados } from "@/lib/campanas/datos-abiertos";
+import TablaDeLideres from "@/components/gamificacion/TablaDeLideres";
+import { obtenerTablasPorPeriodo, tablaTieneDatos } from "@/lib/gamificacion/clasificacion";
 import { DATA_TYPE_LABELS, buscarConjuntosAbiertos, contarConjuntosPublicados } from "@/lib/open-data";
+import type { DataType } from "@/types";
+import { camposDelBanner } from "@/lib/campanas/banner-predeterminado";
+import { aportesDeLaPortada, type AporteDeLaComunidad } from "@/lib/aportes/comunidad";
+import TarjetaDeAporteDeLaComunidad from "@/components/aportes/TarjetaDeAporteDeLaComunidad";
 
-// Página pública: se regenera cada cinco minutos y el resto del tiempo se
-// sirve estática, para no golpear la base de datos en cada visita.
-export const revalidate = 300;
+// En vivo (2026-10-31): se arma en cada visita, sin la caché de cinco minutos de antes.
+export const dynamic = "force-dynamic";
 
 const nf = new Intl.NumberFormat("es-MX");
 
@@ -38,46 +55,74 @@ const PASOS = [
   },
 ];
 
-const COVER_GRADIENTS = [
-  "from-accent to-accent/40",
-  "from-ok to-ok/40",
-  "from-warn to-warn/40",
+/** Campañas de "Lo más reciente": una fila de 3 en escritorio (2026-11-13; antes 6, en dos filas). */
+const CAMPANAS_RECIENTES = 3;
+
+const PUBLICOS = ["organizaciones", "voluntarios", "investigadores", "comunidades"];
+
+// Solo promesas que el sistema cumple (dominio.md § 5 y § 9).
+const GARANTIAS = [
+  "Cada aporte lo revisa una persona antes de contar",
+  "Los datos abiertos no incluyen quién aportó",
+  "La supervisión decide qué se publica",
 ];
 
+const ANCHO = "mx-auto max-w-[1180px] px-6";
+const TITULO_DE_SECCION = "text-[28px] font-semibold leading-tight tracking-tight text-system-900 md:text-[34px]";
+const ETIQUETA_DE_SECCION = "mb-3 font-mono text-[13px] text-system-600";
+
 interface CifrasReales {
+  campanasActivas: number;
   campanasCreadas: number;
-  participantes: number;
+  usuariosRegistrados: number;
   datosRecolectados: number;
   organizaciones: number;
 }
 
 const CIFRAS_VACIAS: CifrasReales = {
+  campanasActivas: 0,
   campanasCreadas: 0,
-  participantes: 0,
+  usuariosRegistrados: 0,
   datosRecolectados: 0,
   organizaciones: 0,
 };
 
 /**
  * Tracción real de la plataforma: sin "+" ni cifras redondeadas, son conteos
- * exactos de la BD. Esta página se prerrenderiza en el build (revalidate =
- * 300) y ese build corre sin Postgres disponible (imagen de Docker, sin la
- * red de docker-compose); igual que contarFilas en metricas.ts, si la BD no
- * responde se muestra en 0 en vez de tumbar el build o la página.
+ * exactos de la BD. Igual que contarFilas en metricas.ts, si la BD no responde
+ * se muestra en 0 en vez de tumbar la página.
  */
 async function obtenerCifras(): Promise<CifrasReales> {
   try {
+    // Qué cuenta cada cifra (2026-10-24, decisiones del usuario; antes contaba todas las campañas, todos
+    // los aportes, solo personas con cuenta y creadores distintos):
+    //   - campañas activas (2026-11-12, a pedido del usuario): solo las de estado `activa`, las que reciben
+    //     aportes ahora (sin las pausadas);
+    //   - bases de datos disponibles (antes "Campañas publicadas"; nombre del 2026-11-12, a pedido del
+    //     usuario): solo las finalizadas cuyos datos publicó su supervisor o el SuperUsuario, igual que
+    //     /datos (2026-11-09, decisión del usuario; antes activa, pausada y finalizada);
+    //   - usuarios registrados: todas las cuentas con el correo verificado, sin las ya eliminadas (2026-11-09,
+    //     a pedido del usuario: "todos", no solo quienes aportaron o crearon una campaña; antes "Participantes",
+    //     personas y dispositivos sin cuenta con al menos un aporte aprobado). Las que están en baja todavía
+    //     cuentan: siguen registradas hasta que se eliminan;
+    //   - datos: solo aportes aprobados, como la meta y los datos abiertos;
+    //   - organizaciones: quién organiza las campañas activas y finalizadas (2026-11-09, decisión del usuario;
+    //     antes también las pausadas): la organización escrita o, si no hay, el nombre del creador, como
+    //     quienOrganiza(), sin distinguir mayúsculas.
     const result = await pool.query(`
       SELECT
-        (SELECT COUNT(*)::int FROM campanas) AS campanas_creadas,
-        (SELECT COUNT(DISTINCT user_id)::int FROM aportes WHERE user_id IS NOT NULL) AS participantes,
-        (SELECT COUNT(*)::int FROM aportes) AS datos_recolectados,
-        (SELECT COUNT(DISTINCT creator_id)::int FROM campanas) AS organizaciones
+        (SELECT COUNT(*)::int FROM campanas WHERE status = 'activa') AS campanas_activas,
+        (SELECT COUNT(*)::int FROM campanas WHERE ${sqlDatosPublicados("campanas")}) AS campanas_creadas,
+        (SELECT COUNT(*)::int FROM usuarios WHERE email_verificado AND eliminada_en IS NULL) AS usuarios_registrados,
+        (SELECT COUNT(*)::int FROM aportes WHERE status = 'aceptado') AS datos_recolectados,
+        (SELECT COUNT(DISTINCT lower(COALESCE(NULLIF(trim(organizer), ''), NULLIF(trim(creator_name), ''))))::int
+           FROM campanas WHERE status IN ('activa', 'finalizada')) AS organizaciones
     `);
     const row = result.rows[0] ?? {};
     return {
+      campanasActivas: Number(row.campanas_activas ?? 0),
       campanasCreadas: Number(row.campanas_creadas ?? 0),
-      participantes: Number(row.participantes ?? 0),
+      usuariosRegistrados: Number(row.usuarios_registrados ?? 0),
       datosRecolectados: Number(row.datos_recolectados ?? 0),
       organizaciones: Number(row.organizaciones ?? 0),
     };
@@ -86,275 +131,347 @@ async function obtenerCifras(): Promise<CifrasReales> {
   }
 }
 
-interface CampanaDestacada {
-  id: string;
-  name: string;
-  tag: string;
-  currentContributions: number;
-  goalContributions: number;
-  participants: number;
+const FECHA_CORTA = new Intl.DateTimeFormat("es-MX", { day: "numeric", month: "short", timeZone: "UTC" });
+
+/** La lista de participación también alimenta las cinco tarjetas de la franja. */
+const ORDEN_DE_LA_VITRINA = "est.participants DESC, est.current_contributions DESC, c.id DESC";
+
+async function campanasDeLaVitrina(orden: string, limite: number): Promise<CampanaDePortada[]> {
+  const result = await pool.query(
+    `SELECT c.id, c.name, c.tematica, c.banner_path, c.updated_at, c.banner_scale, c.banner_position_x, c.banner_position_y,
+            c.goal_contributions, to_char(c.start_date, 'YYYY-MM-DD') AS inicio,
+            to_char(c.end_date, 'YYYY-MM-DD') AS cierre, est.approved_contributions,
+            (SELECT COALESCE(array_agg(t.tipo ORDER BY t.tipo), '{}') FROM campana_tipos t WHERE t.campana_id = c.id) AS tipos
+     FROM campanas c
+     JOIN campana_estadisticas est ON est.campana_id = c.id
+     WHERE c.status = 'activa'
+     ORDER BY ${orden}
+     LIMIT $1`,
+    [limite]
+  );
+  return result.rows.map((row) => ({
+    id: String(row.id),
+    name: String(row.name ?? ""),
+    tematica: String(row.tematica ?? ""),
+    // Siempre con imagen: la suya o la de su temática (2026-11-21).
+    ...camposDelBanner(row),
+    tipos: (row.tipos as DataType[]).map((tipo) => DATA_TYPE_LABELS[tipo] ?? tipo),
+    startDate: row.inicio ? String(row.inicio) : null,
+    daysRemaining: calculateCampaignDaysRemaining(row.cierre),
+    pct: porcentajeDeMeta(Number(row.approved_contributions ?? 0), Number(row.goal_contributions ?? 0)),
+    cierre: row.cierre ? FECHA_CORTA.format(new Date(`${row.cierre}T00:00:00Z`)) : null,
+  }));
 }
 
-/** Campañas activas con más participación, para la vitrina de la landing. */
-async function obtenerCampanasDestacadas(): Promise<CampanaDestacada[]> {
+/** Campañas destacadas; vacío si no hay campañas activas o la BD no responde. */
+async function obtenerVitrina(): Promise<CampanaDePortada[]> {
   try {
-    const result = await pool.query(
-      `SELECT id, name, COALESCE(NULLIF(tag, ''), tematica) AS tag, current_contributions, goal_contributions, participants
-       FROM campanas
-       WHERE status = 'activa'
-       ORDER BY participants DESC, current_contributions DESC
-       LIMIT 3`
-    );
-    return result.rows.map((row) => ({
-      id: String(row.id),
-      name: String(row.name ?? ""),
-      tag: String(row.tag ?? ""),
-      currentContributions: Number(row.current_contributions ?? 0),
-      goalContributions: Number(row.goal_contributions ?? 0),
-      participants: Number(row.participants ?? 0),
-    }));
+    // Una programada cuya hora de inicio ya llegó entra sin esperar a la tarea de cada minuto.
+    await activateScheduledCampaigns();
+    await finalizeExpiredCampaigns();
+    return await campanasDeLaVitrina(ORDEN_DE_LA_VITRINA, 5);
   } catch {
     return [];
   }
-}
-
-interface AporteReciente {
-  id: string;
-  tag: string;
-  description: string;
-  submittedAt: string; // ISO
-}
-
-function comoHashtag(texto: string): string {
-  const limpio = texto
-    .normalize("NFD")
-    .replace(/[̀-ͯ]/g, "")
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-  return `#${limpio || "campana"}`;
 }
 
 /**
- * Últimos aportes YA APROBADOS de campañas visibles públicamente (activa,
- * pausada o finalizada). Nunca incluye quién aportó (dominio.md § 9): solo
- * la temática de la campaña, la hora y una parte de la descripción.
- * Deliberadamente no se muestran aportes "pendiente" para no exhibir
- * contenido todavía sin revisar en la página pública.
+ * Últimos aportes YA APROBADOS de campañas visibles públicamente, completos (con su archivo) desde el
+ * 2026-11-22 (lib/aportes/comunidad.ts, que también abre su archivo sin sesión). "Ver más" lleva a /comunidad. Nunca incluye quién
+ * aportó (dominio.md § 9). Deliberadamente sin aportes "pendiente": nada sin revisar en la página pública.
  */
-async function obtenerAportesRecientes(): Promise<AporteReciente[]> {
+async function obtenerAportesRecientes(): Promise<AporteDeLaComunidad[]> {
   try {
-    const result = await pool.query(
-      `SELECT a.id, COALESCE(NULLIF(c.tag, ''), c.tematica) AS tag, a.description, a.submitted_at
-       FROM aportes a
-       JOIN campanas c ON c.id = a.campaign_id
-       WHERE a.status = 'aceptado' AND c.status IN ('activa', 'pausada', 'finalizada')
-       ORDER BY a.submitted_at DESC
-       LIMIT 4`
-    );
-    return result.rows.map((row) => ({
-      id: String(row.id),
-      tag: String(row.tag ?? ""),
-      description: String(row.description ?? ""),
-      submittedAt: row.submitted_at ? new Date(String(row.submitted_at)).toISOString() : new Date().toISOString(),
-    }));
+    return await aportesDeLaPortada();
   } catch {
     return [];
   }
 }
 
+/** Encabezado de sección: etiqueta en mono, título, texto y un enlace a la derecha. */
+function EncabezadoDeSeccion({
+  id,
+  etiqueta,
+  titulo,
+  texto,
+  enlace,
+}: {
+  id: string;
+  etiqueta?: string;
+  titulo: string;
+  texto: string;
+  enlace?: { href: string; texto: string };
+}) {
+  return (
+    <div className="landing-revelar mb-8 flex flex-wrap items-end justify-between gap-4">
+      <div className="max-w-2xl">
+        {etiqueta && <p className={ETIQUETA_DE_SECCION}>{etiqueta}</p>}
+        <h2 id={id} className={TITULO_DE_SECCION}>
+          {titulo}
+        </h2>
+        <p className="mt-3 text-[15px] leading-relaxed text-system-600">{texto}</p>
+      </div>
+      {enlace && (
+        <ButtonLink href={enlace.href} variant="secondary" size="sm">
+          {enlace.texto} →
+        </ButtonLink>
+      )}
+    </div>
+  );
+}
+
 export default async function LandingPage() {
-  const [{ conjuntos: destacados }, totalConjuntos, aportesRecientes, cifras, campanasDestacadas] = await Promise.all([
+  const [{ conjuntos: destacados }, totalConjuntos, aportesRecientes, cifras, vitrina, recientes] = await Promise.all([
     buscarConjuntosAbiertos({ orden: "cobertura" }),
     contarConjuntosPublicados(),
     obtenerAportesRecientes(),
     obtenerCifras(),
-    obtenerCampanasDestacadas(),
+    obtenerVitrina(),
+    // "Lo más reciente" (2026-11-12): las mismas campañas y tarjetas que /explorar, de la más nueva a la más vieja.
+    buscarCampanasParaExplorar({ orden: "recientes", limite: CAMPANAS_RECIENTES }),
   ]);
+  // Tabla de líderes (datos reales de la BD). Sin datos (BD vacía o recién construida), la sección no se pinta.
+  // Con datos desde siempre se pinta la sección; los periodos cortos pueden venir vacíos (lo dice la tabla).
+  const tablas = await obtenerTablasPorPeriodo();
+  const tablaDeLideres = tablaTieneDatos(tablas.siempre) ? tablas : null;
+  const campanasDestacadas = vitrina;
 
   return (
-    <div className="min-h-screen bg-paper">
-      <PublicHeader />
+    <div className="min-h-screen bg-white">
+      <PublicHeader enInicio variante="portada" />
 
-      <main className="mx-auto max-w-4xl px-6 pb-24 pt-16 text-center">
-        <p className="landing-entrada mb-4 font-mono text-[10.5px] uppercase tracking-widest text-accent">
-          Plataforma de crowdsourcing de datos
-        </p>
-        <h1 style={retraso(90)} className="landing-entrada mx-auto max-w-2xl text-[46px] font-extrabold leading-[1.08] tracking-tight text-ink">
-          Cada dato cuenta, cuando lo cuenta la comunidad
-        </h1>
-        <p style={retraso(180)} className="landing-entrada mx-auto mt-5 max-w-xl text-[16.5px] leading-relaxed text-ink-2">
-          <span className="marca-animada">DataForGood</span> conecta organizaciones con personas dispuestas a aportar
-          información en campo —fotos, audio o texto— para causas sociales,
-          ambientales y comunitarias.
-        </p>
+      {/* Todo el contenido va en <main> (antes las secciones de abajo quedaban fuera de toda región). */}
+      <main id="contenido">
+        <section className="pt-14 text-center md:pt-20">
+          <div className="mx-auto max-w-3xl px-6">
+            <p className="landing-entrada mb-4 font-mono text-[13px] text-system-600">
+              <PalabraRotativa inicio="DataForGood es para" palabras={PUBLICOS} />
+            </p>
+            <h1
+              style={retraso(90)}
+              className="landing-entrada text-[36px] font-semibold leading-[1.1] tracking-tight text-system-900 md:text-[48px]"
+            >
+              Cada dato cuenta, cuando lo cuenta la comunidad
+            </h1>
+            <p style={retraso(180)} className="landing-entrada mx-auto mt-5 max-w-xl text-[17px] leading-relaxed text-system-600 md:text-[19px]">
+              <span className="marca-animada">DataForGood</span> conecta a quienes quieren ayudar con quienes están en el lugar de los hechos.
+              Crea una campaña y deja que tu comunidad la alimente con fotos, videos, audios, documentos o testimonios para causas
+              sociales, ambientales y comunitarias.
+            </p>
+            <div style={retraso(270)} className="landing-entrada mt-8 flex flex-wrap justify-center gap-2.5">
+              <ButtonLink href="/registro" variant="primary">
+                Crear una campaña
+              </ButtonLink>
+              <ButtonLink href="/explorar" variant="secondary">
+                Explorar campañas
+              </ButtonLink>
+            </div>
+          </div>
 
-        <div style={retraso(270)} className="landing-entrada mt-8 flex flex-wrap justify-center gap-2.5">
-          <ButtonLink href="/registro" variant="primary">
-            Crear una campaña
-          </ButtonLink>
-          <ButtonLink href="/explorar" variant="secondary">
-            Explorar campañas
-          </ButtonLink>
-        </div>
+          <FranjaDeCampo style={retraso(360)} className="landing-entrada mt-12 min-h-[260px] md:min-h-[300px]">
+            {campanasDestacadas.length > 0 && (
+              <section aria-labelledby="campanas-mas-participacion" className={`${ANCHO} relative py-6 text-left md:py-8`}>
+                <h2 id="campanas-mas-participacion" className="text-xl font-semibold tracking-tight text-system-900 md:text-2xl">
+                  Campañas con más participación
+                </h2>
+                <ol className="-mx-2 mt-2 flex snap-x snap-proximity gap-3 overflow-x-auto p-2 lg:grid lg:grid-cols-5 lg:overflow-visible">
+                  {campanasDestacadas.map((c) => (
+                    <li key={c.id} className="w-[78%] max-w-64 shrink-0 snap-center sm:w-56 lg:w-auto lg:min-w-0">
+                      <Link href={`/campanas/${c.id}`} className="landing-tarjeta flex h-full flex-col rounded-[18px] bg-white p-3 shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-600">
+                        <div className="h-24 overflow-hidden rounded-lg bg-system-100">
+                          {/* eslint-disable-next-line @next/next/no-img-element -- el banner conserva el encuadre elegido para la campaña. */}
+                          <img
+                            src={`${BASE_PATH}/api/campanas/${c.id}/banner?v=${encodeURIComponent(c.bannerVersion ?? "")}`}
+                            alt=""
+                            className="h-full w-full object-cover"
+                            style={{ objectPosition: `${c.bannerPositionX}% ${c.bannerPositionY}%`, transform: `scale(${c.bannerScale})` }}
+                          />
+                        </div>
+                        <h3 className="mt-3 line-clamp-2 break-words text-[15px] font-semibold leading-snug text-system-900">{c.name}</h3>
+                        <p className="mt-1 text-[12px] text-system-600">{c.cierre ? `Cierra el ${c.cierre}` : "Sin fecha de cierre"}</p>
+                        <div className="mt-auto pt-3">
+                          <p className="mb-1 text-[12px] text-system-600">Meta de aportes</p>
+                          <ProgressBar pct={c.pct} tone="ok" conPorcentaje />
+                        </div>
+                      </Link>
+                    </li>
+                  ))}
+                </ol>
+              </section>
+            )}
+          </FranjaDeCampo>
+        </section>
 
-        {aportesRecientes.length > 0 ? (
-          <div className="mt-14 grid grid-cols-2 gap-4 md:grid-cols-4">
-            {aportesRecientes.map((post, i) => (
-              <div
-                key={post.id}
-                className="landing-entrada landing-tarjeta flex flex-col justify-between rounded-lg border border-line bg-surface p-4 text-left"
-                style={{ minHeight: 140, ...retraso(380 + i * 90) }}
-              >
-                <p className="text-[13px] leading-snug text-ink">
-                  &ldquo;{post.description.length > 90 ? `${post.description.slice(0, 90)}…` : post.description}&rdquo;
-                </p>
-                <div className="mt-3 flex items-center justify-between">
-                  <div>
-                    <p className="text-[12px] font-medium text-accent">{comoHashtag(post.tag)}</p>
-                    <p className="font-mono text-[11px] text-ink-3">
-                      {new Date(post.submittedAt).toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit" })}
-                    </p>
-                  </div>
-                  <Tag tone="ok">Aprobado</Tag>
-                </div>
+        <section aria-label="La plataforma en cifras" className={`${ANCHO} py-12`}>
+          <p className="mb-6 text-center font-mono text-[13px] text-system-600">DataForGood, en cifras reales</p>
+          {/* 5 cifras: en 2 columnas la última ocupa la fila entera para quedar centrada. */}
+          <div className="grid grid-cols-2 gap-6 text-center sm:grid-cols-5 max-sm:[&>*:last-child]:col-span-2">
+            {[
+              { valor: cifras.organizaciones, etiqueta: "Organizaciones" },
+              { valor: cifras.usuariosRegistrados, etiqueta: "Usuarios registrados" },
+              { valor: cifras.campanasActivas, etiqueta: "Campañas activas" },
+              { valor: cifras.datosRecolectados, etiqueta: "Aportes aprobados" },
+              { valor: cifras.campanasCreadas, etiqueta: "Bases de datos disponibles" },
+            ].map((k) => (
+              <div key={k.etiqueta}>
+                <ContadorAnimado valor={k.valor} className="block text-[30px] font-semibold tracking-tight text-system-900" />
+                <p className="mt-1 text-[13px] text-system-600">{k.etiqueta}</p>
               </div>
             ))}
           </div>
-        ) : (
-          <p className="mt-14 text-[13px] text-ink-3">
-            Todavía no hay aportes aprobados que mostrar aquí.
-          </p>
+        </section>
+
+        {/* Lo más reciente: las campañas activas más nuevas de todas las temáticas. */}
+        {recientes.length > 0 && (
+          <section aria-labelledby="campanas-recientes" className={`${ANCHO} py-12 md:py-20`}>
+            <EncabezadoDeSeccion
+              id="campanas-recientes"
+              etiqueta="Lo más reciente"
+              titulo="Campañas más recientes"
+              texto="Las últimas campañas que empezaron a recibir aportes, de todas las temáticas."
+              enlace={{ href: "/explorar", texto: "Ver todas" }}
+            />
+            <ul className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              {recientes.map((c, i) => (
+                // flex: cada tarjeta ocupa todo el alto de su fila.
+                <li key={c.id} className="flex min-w-0 *:w-full">
+                  <TarjetaDeCampanaPublica campana={c} indice={i} nivel="h3" compacta />
+                </li>
+              ))}
+            </ul>
+          </section>
         )}
+
+        {vitrina.length > 0 && (
+          <section aria-labelledby="campanas-destacadas" className={`${ANCHO} py-12 md:py-20`}>
+            <EncabezadoDeSeccion
+              id="campanas-destacadas"
+              etiqueta="Campañas destacadas"
+              titulo="Súmate a lo que está pasando"
+              texto="Campañas activas que reciben aportes ahora mismo."
+              enlace={{ href: "/explorar", texto: "Ver todas" }}
+            />
+            <div className="landing-revelar">
+              <CampanasDestacadas campanas={vitrina} />
+            </div>
+          </section>
+        )}
+
+        {destacados.length > 0 && (
+          <section aria-labelledby="datos-abiertos" className={`${ANCHO} py-12 md:py-20`}>
+            <EncabezadoDeSeccion
+              id="datos-abiertos"
+              etiqueta="Datos abiertos"
+              titulo="Datos de campañas, abiertos para todos"
+              texto={`Cuando una campaña termina y la supervisión lo aprueba, la información que reunió se publica como un conjunto de datos que cualquiera puede consultar y descargar. ${nf.format(totalConjuntos)} ${totalConjuntos === 1 ? "conjunto disponible" : "conjuntos disponibles"}.`}
+              enlace={{ href: "/datos", texto: "Explorar el catálogo" }}
+            />
+            <ul className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              {destacados.slice(0, 4).map((c, i) => (
+                <li key={c.id} className="landing-revelar">
+                  <TarjetaDeConjunto conjunto={c} indice={i} />
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+
+        {aportesRecientes.length > 0 && (
+          <section aria-labelledby="aportes-recientes" className={`${ANCHO} pb-14 md:pb-24`}>
+            <EncabezadoDeSeccion
+              id="aportes-recientes"
+              etiqueta="Desde el campo"
+              titulo="Lo último que aportó la comunidad"
+              texto="Aportes ya aprobados, sin datos de quién los envió."
+            />
+            {/* 8 aportes en dos filas de 4 en escritorio (2026-11-22, a pedido del usuario), con el aporte completo arriba. */}
+            <ul className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              {aportesRecientes.map((post) => (
+                <TarjetaDeAporteDeLaComunidad key={post.id} aporte={post} className="landing-revelar landing-tarjeta" />
+              ))}
+            </ul>
+            {/* Los 50 aportes más recientes de la comunidad, en vivo (/comunidad; 50 fijos desde el 2026-11-23, fa42cc4). */}
+            <div className="landing-revelar mt-8 flex justify-center">
+              <ButtonLink href="/comunidad" variant="secondary" size="sm">
+                Ver más →
+              </ButtonLink>
+            </div>
+          </section>
+        )}
+
+        {tablaDeLideres && (
+          <section aria-labelledby="tabla-de-lideres" className="bg-system-100">
+            <div className={`${ANCHO} py-14 md:py-20`}>
+              <EncabezadoDeSeccion
+                id="tabla-de-lideres"
+                titulo="Quienes más aportan a la comunidad"
+                texto="Solo cuentan los aportes aprobados. Mira quién más aportó hoy, este mes, este año o desde siempre."
+                enlace={{ href: "/progreso/leaderboard", texto: "Ver tabla completa" }}
+              />
+              <div className="landing-revelar">
+                <TablaDeLideres tablas={tablaDeLideres} />
+              </div>
+            </div>
+          </section>
+        )}
+
+        <section id="como-funciona" aria-labelledby="titulo-como-funciona" className={`${ANCHO} py-14 md:py-24`}>
+          <div className="landing-revelar mx-auto max-w-2xl text-center">
+            <h2 id="titulo-como-funciona" className={TITULO_DE_SECCION}>
+              Tres pasos, de la idea al dato
+            </h2>
+            <p className="mt-3 text-[15px] leading-relaxed text-system-600">
+              Tú defines qué necesitas, la comunidad lo recolecta y tú decides qué sirve.
+            </p>
+            <ButtonLink href="/registro" variant="secondary" size="sm" className="mt-6">
+              Crear una campaña →
+            </ButtonLink>
+          </div>
+          <ol className="mx-auto mt-12 grid max-w-4xl grid-cols-1 gap-4 md:grid-cols-3">
+            {PASOS.map((p, i) => (
+              <li
+                key={p.numero}
+                className={`landing-revelar rounded-[18px] border-2 border-system-900 bg-white p-5 ${i === 1 ? "md:mt-8" : i === 2 ? "md:mt-16" : ""}`}
+              >
+                <p className="mb-6 font-mono text-[13px] text-system-600" aria-hidden="true">
+                  {p.numero}
+                </p>
+                <h3 className="mb-1.5 text-[16px] font-semibold text-system-900">{p.titulo}</h3>
+                <p className="text-[13.5px] leading-relaxed text-system-600">{p.texto}</p>
+              </li>
+            ))}
+          </ol>
+        </section>
+
+        <section aria-labelledby="sobre-dataforgood" className="border-t border-system-200">
+          <div className={`${ANCHO} grid grid-cols-1 gap-10 py-14 md:grid-cols-2 md:py-20`}>
+            <div className="landing-revelar">
+              <p className={ETIQUETA_DE_SECCION}>Acerca de DataForGood</p>
+              <h2 id="sobre-dataforgood" className={TITULO_DE_SECCION}>
+                ¿Tienes un proyecto con impacto social?
+              </h2>
+              <p className="mt-3 text-[15px] leading-relaxed text-system-600">
+                Publica tu primera campaña y empieza a recolectar datos en minutos.
+              </p>
+              <ButtonLink href="/registro" variant="primary" className="mt-6">
+                Comenzar ahora
+              </ButtonLink>
+            </div>
+            <ul className="landing-revelar flex flex-col justify-center gap-3">
+              {GARANTIAS.map((g) => (
+                <li key={g} className="flex items-start gap-2.5 text-[15px] text-system-900">
+                  <span aria-hidden="true" className="font-bold text-success-700">
+                    ✓
+                  </span>
+                  {g}
+                </li>
+              ))}
+            </ul>
+          </div>
+        </section>
       </main>
 
-      <section className="w-full bg-ink" aria-label="La plataforma en cifras">
-        <div className="mx-auto grid max-w-4xl grid-cols-2 gap-6 px-6 py-8 sm:grid-cols-4">
-          {[
-            { valor: cifras.campanasCreadas, etiqueta: "Campañas creadas" },
-            { valor: cifras.participantes, etiqueta: "Participantes" },
-            { valor: cifras.datosRecolectados, etiqueta: "Datos recolectados" },
-            { valor: cifras.organizaciones, etiqueta: "Organizaciones" },
-          ].map((k) => (
-            <div key={k.etiqueta}>
-              <ContadorAnimado valor={k.valor} className="block font-mono text-2xl font-extrabold text-white" />
-              <p className="mt-1 font-mono text-[10.5px] uppercase tracking-widest text-white/60">
-                {k.etiqueta}
-              </p>
-            </div>
-          ))}
-        </div>
-      </section>
-
-      <section id="como-funciona" className="mx-auto max-w-4xl px-6 pb-24 pt-16">
-        <div className="landing-revelar mb-9 text-center">
-          <p className="mb-2.5 font-mono text-[10.5px] uppercase tracking-widest text-ink-3">
-            El proceso
-          </p>
-          <h2 className="text-[28px] font-extrabold tracking-tight text-ink">
-            Tres pasos, de la idea al dato
-          </h2>
-        </div>
-        <ol className="grid grid-cols-1 gap-6 sm:grid-cols-3">
-          {PASOS.map((p) => (
-            <li key={p.numero} className="landing-revelar">
-              <p className="mb-1.5 font-mono text-[11px] text-ink-3" aria-hidden="true">
-                {p.numero}
-              </p>
-              <h3 className="mb-1 text-[13.5px] font-semibold text-ink">{p.titulo}</h3>
-              <p className="text-[13px] leading-relaxed text-ink-2">{p.texto}</p>
-            </li>
-          ))}
-        </ol>
-      </section>
-
-      {campanasDestacadas.length > 0 && (
-        <section className="mx-auto max-w-4xl px-6 pb-24" aria-label="Campañas destacadas">
-          <div className="landing-revelar mb-5 flex flex-wrap items-end justify-between gap-3">
-            <h2 className="text-2xl font-extrabold text-ink">Campañas destacadas</h2>
-            <Link href="/explorar" className="text-[13px] font-semibold text-accent hover:underline">
-              Ver todas →
-            </Link>
-          </div>
-          <div className="grid grid-cols-1 gap-3 text-left sm:grid-cols-3">
-            {campanasDestacadas.map((c, i) => {
-              const pct = c.goalContributions
-                ? Math.min(100, Math.round((c.currentContributions / c.goalContributions) * 100))
-                : 0;
-              return (
-                <Link key={c.id} href={`/campanas/${c.id}`} className="landing-revelar block rounded-lg">
-                  <Card className="landing-tarjeta h-full hover:border-accent">
-                    <div className={`-mx-4 -mt-4 mb-3 h-24 rounded-t-lg bg-gradient-to-br ${COVER_GRADIENTS[i % COVER_GRADIENTS.length]}`} />
-                    <div className="mb-2 flex items-start justify-between gap-2">
-                      <p className="text-[15px] font-bold text-ink">{c.name}</p>
-                      <Tag tone="ok">Activa</Tag>
-                    </div>
-                    <ProgressBar pct={pct} tone="ok" />
-                    <p className="mt-2 font-mono text-[11px] text-ink-3">
-                      {nf.format(c.participants)} participantes · {pct}% de la meta
-                    </p>
-                  </Card>
-                </Link>
-              );
-            })}
-          </div>
-        </section>
-      )}
-
-      {destacados.length > 0 && (
-        <section className="mx-auto max-w-4xl px-6 pb-24" aria-label="Datos abiertos">
-          <div className="landing-revelar mb-5 flex flex-wrap items-end justify-between gap-3">
-            <div>
-              <h2 className="text-2xl font-extrabold text-ink">Datos abiertos</h2>
-              <p className="mt-1 max-w-md text-left text-[13.5px] text-ink-2">
-                Cuando una campaña cierra, sus aportes aprobados se publican como un conjunto
-                consultable. {nf.format(totalConjuntos)}{" "}
-                {totalConjuntos === 1 ? "conjunto disponible" : "conjuntos disponibles"}.
-              </p>
-            </div>
-            <Link href="/datos" className="text-[13px] font-semibold text-accent hover:underline">
-              Explorar el catálogo →
-            </Link>
-          </div>
-          <div className="grid grid-cols-1 gap-3 text-left sm:grid-cols-3">
-            {destacados.slice(0, 3).map((c) => (
-              <Link key={c.id} href={`/datos/${c.id}`} className="landing-revelar block rounded-lg">
-                <Card className="landing-tarjeta h-full hover:border-accent">
-                  <p className="text-[14px] font-bold text-ink">{c.name}</p>
-                  <p className="mt-1 text-[12px] text-ink-2">
-                    {c.organizer || "Sin organización"}
-                  </p>
-                  <div className="mt-2.5 flex flex-wrap gap-1.5">
-                    {(c.formats.length > 0 ? c.formats : c.dataTypes.map((dt) => DATA_TYPE_LABELS[dt] ?? dt))
-                      .slice(0, 3)
-                      .map((f) => (
-                        <Tag key={f}>{f}</Tag>
-                      ))}
-                  </div>
-                  <p className="mt-2.5 font-mono text-[11px] text-ink-3">
-                    {nf.format(c.approvedContributions)} aportes · {c.sizeLabel} ·{" "}
-                    {nf.format(c.downloads)} descargas
-                  </p>
-                </Card>
-              </Link>
-            ))}
-          </div>
-        </section>
-      )}
-
-      <section className="landing-brillo w-full bg-ink px-6 py-16 text-center">
-        <h2 className="mx-auto max-w-xl text-[26px] font-extrabold tracking-tight text-white">
-          ¿Tienes un proyecto con impacto social?
-        </h2>
-        <p className="mt-2.5 text-[13px] text-white/65">
-          Publica tu primera campaña y empieza a recolectar datos en minutos.
-        </p>
-        <ButtonLink href="/registro" variant="primary" className="mt-6 inline-flex">
-          Comenzar ahora
-        </ButtonLink>
-      </section>
-
+      <ActualizacionEnVivo />
       <PublicFooter />
     </div>
   );

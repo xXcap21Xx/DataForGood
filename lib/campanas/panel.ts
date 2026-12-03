@@ -1,5 +1,8 @@
 import { pool } from "@/lib/db";
-import { calculateCampaignDaysRemaining, normalizeCampaignDate } from "@/lib/campaign-date";
+import { columnaDeTipos } from "@/lib/campanas/tipos-de-campana";
+import { ZONA_DE_CAMPANAS, calculateCampaignDaysRemaining, hoyEnTepic, normalizeCampaignDate } from "@/lib/campaign-date";
+import type { Periodo } from "@/lib/periodo";
+import { serieDeTiempo, type SerieDeTiempo } from "@/lib/series-de-tiempo";
 
 /*
  * Datos del "Panel de campaña" de la vista de supervisor (usuario promovido
@@ -18,7 +21,7 @@ const ETIQUETA_DE_TIPO: Record<string, string> = {
   foto: "Foto",
   video: "Video",
   audio: "Audio",
-  documento: "Documento",
+  documento: "Archivo",
 };
 
 export type PanelDeCampana = {
@@ -29,6 +32,8 @@ export type PanelDeCampana = {
   fechaFin: string | null;
   diasRestantes: number | null;
   meta: number;
+  /** Último cambio de la campaña o de sus aportes (ISO), para "Actualizado hace 5 min". */
+  actualizadoEn: string | null;
   metricas: {
     recibidos: number;
     aprobados: number;
@@ -38,7 +43,11 @@ export type PanelDeCampana = {
   };
   /** Porcentaje de la meta, sobre aportes recibidos (igual que el panel del creador). */
   porcentajeMeta: number;
-  recoleccionDiaria: { fecha: string; etiqueta: string; valor: number }[];
+  /**
+   * Aportes recibidos por día, semana, mes o año del periodo pedido (2026-11-22; antes, siempre los últimos 14
+   * días). En el histórico empieza el día de inicio de la campaña. Lo pinta ui/GraficaDeTiempo.
+   */
+  recoleccion: SerieDeTiempo;
   /** Sobre aportes aprobados, por cada tipo de dato que admite la campaña. */
   porTipo: { tipo: string; etiqueta: string; valor: number; porcentaje: number }[];
   ritmo: {
@@ -49,20 +58,42 @@ export type PanelDeCampana = {
   };
 };
 
-/** Últimos `dias` días (más antiguo primero), como clave "YYYY-MM-DD" + etiqueta corta. */
+/** Últimos `dias` días de Tepic (más antiguo primero), como clave "YYYY-MM-DD" + etiqueta corta. */
 function diasRecientes(dias: number): { clave: string; etiqueta: string }[] {
-  const hoy = new Date();
+  const [anio, mes, dia] = hoyEnTepic().split("-").map(Number);
   const lista: { clave: string; etiqueta: string }[] = [];
   for (let i = dias - 1; i >= 0; i--) {
-    const fecha = new Date(Date.UTC(hoy.getUTCFullYear(), hoy.getUTCMonth(), hoy.getUTCDate() - i));
+    const fecha = new Date(Date.UTC(anio, mes - 1, dia - i));
     lista.push({ clave: fecha.toISOString().slice(0, 10), etiqueta: NOMBRE_DE_DIA.format(fecha).replace(".", "") });
   }
   return lista;
 }
 
-export async function obtenerPanelDeCampana(campanaId: string | number): Promise<PanelDeCampana | null> {
+/**
+ * Último cambio de la campaña o de sus aportes. submitted_at y reviewed_at van aparte porque no todo
+ * UPDATE de aportes mueve updated_at. GREATEST ignora los NULL (campaña sin aportes).
+ */
+export async function ultimaActualizacionDeCampana(campanaId: string | number): Promise<string | null> {
+  const { rows } = await pool.query<{ actualizado_en: Date | null }>(
+    `SELECT GREATEST(c.updated_at, MAX(a.updated_at), MAX(a.submitted_at), MAX(a.reviewed_at)) AS actualizado_en
+     FROM campanas c
+     LEFT JOIN aportes a ON a.campaign_id = c.id
+     WHERE c.id = $1
+     GROUP BY c.id`,
+    [campanaId],
+  );
+  return rows[0]?.actualizado_en?.toISOString() ?? null;
+}
+
+/** El periodo de la gráfica de recolección cuando la pantalla no pide otro. */
+export const PERIODO_DEL_PANEL: Periodo = { clave: "mes", desde: null, hasta: null };
+
+export async function obtenerPanelDeCampana(
+  campanaId: string | number,
+  periodo: Periodo = PERIODO_DEL_PANEL,
+): Promise<PanelDeCampana | null> {
   const campanaResult = await pool.query(
-    `SELECT id, name, status, start_date, end_date, goal_contributions, data_types FROM campanas WHERE id = $1 LIMIT 1`,
+    `SELECT id, name, status, start_date, end_date, goal_contributions, ${columnaDeTipos()} FROM campanas WHERE id = $1 LIMIT 1`,
     [campanaId],
   );
   if (campanaResult.rowCount === 0) return null;
@@ -71,7 +102,10 @@ export async function obtenerPanelDeCampana(campanaId: string | number): Promise
   const dias = diasRecientes(DIAS);
   const desde = dias[0]?.clave ?? "1970-01-01";
 
-  const [conteos, diaria, tipos] = await Promise.all([
+  const fechaInicio = normalizeCampaignDate(campana.start_date);
+
+  const [actualizadoEn, conteos, diaria, tipos, recoleccion] = await Promise.all([
+    ultimaActualizacionDeCampana(campanaId),
     pool.query<{ recibidos: string; aprobados: string; pendientes: string; rechazados: string; participantes: string }>(
       `SELECT COUNT(*) AS recibidos,
               COUNT(*) FILTER (WHERE status = 'aceptado') AS aprobados,
@@ -81,17 +115,26 @@ export async function obtenerPanelDeCampana(campanaId: string | number): Promise
        FROM aportes WHERE campaign_id = $1`,
       [campanaId],
     ),
+    // El día se cuenta en la hora de Tepic (antes, desde las 17:00 de Tepic los aportes caían en el
+    // día siguiente). submitted_at es TIMESTAMPTZ desde el 2026-10-30.
     pool.query<{ dia: string; n: string }>(
-      `SELECT to_char(date_trunc('day', submitted_at), 'YYYY-MM-DD') AS dia, COUNT(*) AS n
+      `SELECT to_char(submitted_at AT TIME ZONE $3, 'YYYY-MM-DD') AS dia, COUNT(*) AS n
        FROM aportes
-       WHERE campaign_id = $1 AND submitted_at >= $2::date
+       WHERE campaign_id = $1 AND submitted_at >= ($2::date::timestamp AT TIME ZONE $3)
        GROUP BY 1`,
-      [campanaId, desde],
+      [campanaId, desde, ZONA_DE_CAMPANAS],
     ),
     pool.query<{ file_type: string; n: string }>(
       `SELECT file_type, COUNT(*) AS n FROM aportes WHERE campaign_id = $1 AND status = 'aceptado' GROUP BY file_type`,
       [campanaId],
     ),
+    serieDeTiempo({
+      fuente: `SELECT submitted_at AS t, 'aportes' AS s FROM aportes WHERE campaign_id = $1`,
+      parametros: [campanaId],
+      series: ["aportes"],
+      periodo,
+      inicioHistorico: fechaInicio,
+    }),
   ]);
 
   const c = conteos.rows[0];
@@ -120,8 +163,7 @@ export async function obtenerPanelDeCampana(campanaId: string | number): Promise
   });
 
   // Ritmo: promedio diario de los últimos 14 días (o desde el inicio, si la
-  // campaña lleva menos), proyectado sobre lo que falta para la meta.
-  const fechaInicio = normalizeCampaignDate(campana.start_date);
+  // campaña lleva menos), proyectado sobre lo que falta para la meta. No depende del periodo de la gráfica.
   const fechaFin = normalizeCampaignDate(campana.end_date);
   const hoy = dias[dias.length - 1].clave;
   const inicioVentana = fechaInicio && fechaInicio > desde ? fechaInicio : desde;
@@ -144,9 +186,10 @@ export async function obtenerPanelDeCampana(campanaId: string | number): Promise
     fechaFin,
     diasRestantes: fechaFin ? calculateCampaignDaysRemaining(campana.end_date) : null,
     meta,
+    actualizadoEn,
     metricas,
     porcentajeMeta: meta > 0 ? Math.min(100, Math.round((metricas.recibidos / meta) * 100)) : 0,
-    recoleccionDiaria,
+    recoleccion,
     porTipo,
     ritmo: {
       aportesPorDia: Math.round(aportesPorDia * 10) / 10,

@@ -1,6 +1,8 @@
 import { pool } from "@/lib/db";
+import { columnaDeTipos, condicionDeTipos } from "@/lib/campanas/tipos-de-campana";
 import { activateScheduledCampaigns, finalizeExpiredCampaigns, normalizeCampaignDate } from "@/lib/campaign-date";
 import { hasRootSession } from "@/lib/rootSession";
+import { camposDelBanner } from "@/lib/campanas/banner-predeterminado";
 import {
   NOMBRE_DE_TIPO,
   ORDEN_DE_ESTADOS,
@@ -40,19 +42,29 @@ async function prepararLectura(): Promise<void> {
  * participante es un usuario distinto, o un correo distinto si aportó sin
  * cuenta.
  */
+// Desde el 2026-11-26 también trae banner, ubicación y quién la supervisa: el listado usa la tarjeta de /supervisar
+// (components/sistema/TarjetaDeCampanaDelPanel).
 const CAMPANAS_CON_CONTEOS = `
   SELECT c.id, c.name, COALESCE(NULLIF(c.tematica, ''), c.tag, '') AS tematica, c.creator_name,
-         c.data_types, c.status, c.goal_contributions, c.start_date, c.end_date, c.created_at,
+         ${columnaDeTipos("c")}, c.status, c.goal_contributions, c.start_date, c.end_date, c.created_at,
+         c.banner_path, c.updated_at, c.banner_scale, c.banner_position_x, c.banner_position_y,
+         c.todo_el_pais, c.location_city, c.location_state, c.supervisado_por_root, c.supervisor_id,
+         sup.supervisor_nombre,
          COALESCE(a.aportes, 0)::int AS aportes,
+         COALESCE(a.aprobados, 0)::int AS aprobados,
          COALESCE(a.participantes, 0)::int AS participantes
   FROM campanas c
   LEFT JOIN (
     SELECT campaign_id,
            COUNT(*) AS aportes,
+           COUNT(*) FILTER (WHERE status = 'aceptado') AS aprobados,
            COUNT(DISTINCT COALESCE(user_id::text, participant_email, anonimo_id)) AS participantes
     FROM aportes
     GROUP BY campaign_id
-  ) a ON a.campaign_id = c.id`;
+  ) a ON a.campaign_id = c.id
+  LEFT JOIN LATERAL (
+    SELECT CONCAT_WS(' ', u.nombre, u.apellidos) AS supervisor_nombre FROM usuarios u WHERE u.id = c.supervisor_id
+  ) sup ON true`;
 
 function mapearFila(row: Record<string, unknown>): FilaDeCampana {
   const tipos = Array.isArray(row.data_types) ? row.data_types.map(String).filter((t) => esTipo(t)) : [];
@@ -65,8 +77,18 @@ function mapearFila(row: Record<string, unknown>): FilaDeCampana {
     estado: esEstado(String(row.status)) ?? "borrador",
     participantes: Number(row.participantes ?? 0),
     aportes: Number(row.aportes ?? 0),
+    aprobados: Number(row.aprobados ?? 0),
     meta: Number(row.goal_contributions ?? 0),
     venceEn: normalizeCampaignDate(row.end_date),
+    ...camposDelBanner(row),
+    supervisadaPor: row.supervisado_por_root
+      ? "SuperUsuario"
+      : row.supervisor_id != null
+        ? String(row.supervisor_nombre ?? "").trim() || "Un supervisor"
+        : null,
+    todoElPais: Boolean(row.todo_el_pais),
+    municipio: String(row.location_city ?? ""),
+    estadoGeografico: String(row.location_state ?? ""),
   };
 }
 
@@ -74,7 +96,10 @@ export type FiltrosDeCampanas = {
   q?: string;
   estado?: EstadoDeCampana;
   tematica?: string;
-  tipo?: TipoDeDato;
+  /** Subtemática (nombre, aprobada); solo junto con `tematica`. */
+  etiqueta?: string;
+  /** Salen las campañas que piden todos estos tipos (2026-11-03). */
+  tipos?: TipoDeDato[];
   vigencia?: string;
   orden?: string;
   pagina?: number;
@@ -83,7 +108,9 @@ export type FiltrosDeCampanas = {
 const ORDEN_SQL: Record<string, string> = {
   participantes: "participantes DESC, id DESC",
   aportes: "aportes DESC, id DESC",
-  avance: "CASE WHEN goal_contributions > 0 THEN aportes::float / goal_contributions ELSE 0 END DESC, id DESC",
+  avance: "CASE WHEN goal_contributions > 0 THEN aprobados::float / goal_contributions ELSE 0 END DESC, id DESC",
+  menor_avance: "CASE WHEN goal_contributions > 0 THEN aprobados::float / goal_contributions ELSE 0 END ASC, id DESC",
+  menos_aportes: "aportes ASC, id DESC",
   vence: "end_date ASC NULLS LAST, id DESC",
 };
 
@@ -93,8 +120,8 @@ export async function buscarCampanas(f: FiltrosDeCampanas): Promise<{ filas: Fil
 
   // El listado no muestra borradores (ver ESTADOS_DEL_LISTADO).
   const condiciones: string[] = ["status <> 'borrador'"];
-  const valores: (string | number)[] = [];
-  const param = (v: string | number) => {
+  const valores: (string | number | string[])[] = [];
+  const param = (v: string | number | string[]) => {
     valores.push(v);
     return `$${valores.length}`;
   };
@@ -107,7 +134,13 @@ export async function buscarCampanas(f: FiltrosDeCampanas): Promise<{ filas: Fil
   }
   if (f.estado) condiciones.push(`status = ${param(f.estado)}`);
   if (f.tematica) condiciones.push(`tematica = ${param(f.tematica)}`);
-  if (f.tipo) condiciones.push(`data_types ? ${param(f.tipo)}`);
+  if (f.tematica && f.etiqueta) {
+    condiciones.push(
+      `EXISTS (SELECT 1 FROM campana_etiquetas ce JOIN etiquetas e ON e.id = ce.etiqueta_id
+               WHERE ce.campana_id = base.id AND e.aprobada AND e.nombre = ${param(f.etiqueta)})`,
+    );
+  }
+  if (f.tipos?.length) condiciones.push(condicionDeTipos("base", param(f.tipos)));
   if (f.vigencia === "7d" || f.vigencia === "30d" || f.vigencia === "mas30") {
     const hoy = param(hoyLocal());
     condiciones.push(
@@ -152,6 +185,22 @@ export async function contarPorEstado(): Promise<Record<EstadoDeCampana | "todas
     if (e) conteos[e] = Number(r.n);
   }
   return { ...conteos, todas };
+}
+
+/** Etiquetas aprobadas que usan las campañas del listado (sin borradores), por temática, para el filtro. */
+export async function listarEtiquetasPorTematica(): Promise<Record<string, string[]>> {
+  await prepararLectura();
+  const result = await pool.query<{ tematica: string; nombre: string }>(
+    `SELECT DISTINCT c.tematica, e.nombre
+     FROM campanas c
+     JOIN campana_etiquetas ce ON ce.campana_id = c.id
+     JOIN etiquetas e ON e.id = ce.etiqueta_id AND e.aprobada
+     WHERE c.status <> 'borrador'
+     ORDER BY c.tematica, e.nombre`,
+  );
+  const porTema: Record<string, string[]> = {};
+  for (const r of result.rows) (porTema[r.tematica] ??= []).push(r.nombre);
+  return porTema;
 }
 
 /** Temáticas que existen en la BD, para el filtro del listado. */
@@ -202,7 +251,7 @@ export async function obtenerDashboardDeCampanas(): Promise<DashboardDeCampanas>
   // entre metas totales, que dominaría la campaña más grande).
   const conMeta = activas.filter((c) => c.meta > 0);
   const avanceMedio = conMeta.length > 0
-    ? Math.round(conMeta.reduce((s, c) => s + porcentajeDeMeta(c.aportes, c.meta), 0) / conMeta.length)
+    ? Math.round(conMeta.reduce((s, c) => s + porcentajeDeMeta(c.aprobados, c.meta), 0) / conMeta.length)
     : 0;
 
   const diasEntre = (a: string, b: string) => Math.round((Date.parse(b) - Date.parse(a)) / 86_400_000);
@@ -238,8 +287,13 @@ export async function obtenerDashboardDeCampanas(): Promise<DashboardDeCampanas>
     },
     masParticipacion: [...activas]
       .sort((a, b) => b.participantes - a.participantes || b.aportes - a.aportes)
-      .slice(0, 3)
+      .slice(0, 5)
       .map(({ inicio, ...fila }) => (void inicio, fila)),
+    activasSinAportes: activas.filter((c) => c.aportes === 0).length,
+    finalizadas: {
+      conMeta: filas.filter((c) => c.estado === "finalizada" && c.meta > 0).length,
+      alcanzaronMeta: filas.filter((c) => c.estado === "finalizada" && c.meta > 0 && c.aprobados >= c.meta).length,
+    },
     cortadoEn: new Date(),
   };
 }

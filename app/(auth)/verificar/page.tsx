@@ -2,13 +2,16 @@
 
 // Pantalla /verificar: código de 6 dígitos enviado por correo.
 // Datos y acciones: GET/POST /api/auth/verificar y POST /api/auth/verificar/reenviar.
-// La cuenta pendiente se identifica por la cookie pending_verification_id. Siguiente: /bienvenida.
+// La cuenta pendiente se identifica por la cookie verificacion_pendiente (ficha al azar, 2026-11-20).
+// "Reenviar código" espera lo que diga el servidor (resendAvailableAt: 30 s entre códigos y un tope
+// por hora, lib/verification.ts) y muestra los segundos que faltan. Siguiente: /bienvenida.
 
 import { Suspense, useEffect, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Button from "@/components/ui/Button";
 import { BASE_PATH } from "@/lib/base-path";
 import { conDestino } from "@/lib/redireccion";
+import { PASOS_DEL_REGISTRO } from "@/lib/gamificacion/enfoque-activo";
 
 const CODE_LENGTH = 6;
 const MAX_ATTEMPTS = 3;
@@ -41,6 +44,8 @@ function VerificarForm() {
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [resending, setResending] = useState(false);
+  // Desde cuándo se puede pedir otro código (lo dice el servidor).
+  const [reenviarDesde, setReenviarDesde] = useState<number | null>(null);
   // Hora de referencia de la cuenta regresiva. Se fija junto con expiresAt
   // (nunca durante el render: Date.now() no es puro) y el intervalo la avanza.
   const [now, setNow] = useState<number | null>(null);
@@ -59,6 +64,7 @@ function VerificarForm() {
         setExpiresAt(payload.data.expiresAt ? new Date(payload.data.expiresAt).getTime() : null);
         setNow(Date.now());
         setAttemptsLeft(payload.data.attemptsLeft ?? MAX_ATTEMPTS);
+        setReenviarDesde(payload.data.resendAvailableAt ? new Date(payload.data.resendAvailableAt).getTime() : null);
       } catch {
         router.replace(conDestino("/entrar", next));
       } finally {
@@ -75,6 +81,8 @@ function VerificarForm() {
 
   const remainingMs = expiresAt && now !== null ? expiresAt - now : 0;
   const expired = expiresAt !== null && now !== null && remainingMs <= 0;
+  const segundosParaReenviar =
+    reenviarDesde !== null && now !== null ? Math.max(0, Math.ceil((reenviarDesde - now) / 1000)) : 0;
 
   function handleChange(index: number, value: string) {
     const clean = value.replace(/[^0-9]/g, "").slice(-1);
@@ -137,8 +145,13 @@ function VerificarForm() {
       const response = await fetch(`${BASE_PATH}/api/auth/verificar/reenviar`, { method: "POST" });
       const payload = await response.json().catch(() => ({}));
 
+      if (payload.data?.resendAvailableAt) {
+        setReenviarDesde(new Date(payload.data.resendAvailableAt).getTime());
+      }
+
       if (!response.ok) {
         setError(payload.error ?? "No se pudo reenviar el código");
+        setNow(Date.now());
         return;
       }
 
@@ -156,39 +169,38 @@ function VerificarForm() {
 
   if (loading) {
     return (
-      <div className="rounded-lg border border-line bg-surface p-8 text-center text-[13px] text-ink-2">
+      <div className="rounded-lg border border-system-200 bg-white p-8 text-center text-[13px] text-system-600">
         Cargando…
       </div>
     );
   }
 
   return (
-    <div className="rounded-lg border border-line bg-surface p-8 text-center">
-      <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-lg bg-accent-tint text-accent">
+    <div className="rounded-lg border border-system-200 bg-white p-8 text-center">
+      <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-lg bg-brand-50 text-brand-600">
         <MailIcon />
       </div>
-      <h1 className="text-xl font-extrabold text-ink">Verifica tu correo</h1>
-      <p className="mt-1 font-mono text-[10.5px] uppercase tracking-wider text-accent">
-        Paso 2 de 4 · Verificación
+      <h1 className="text-xl font-extrabold text-system-900">Verifica tu correo</h1>
+      <p className="mt-1 font-mono text-[10.5px] uppercase tracking-wider text-brand-600">
+        {`Paso 2 de ${PASOS_DEL_REGISTRO} · Verificación`}
       </p>
-      <p className="mt-3 text-[13px] text-ink-2">
-        Enviamos un código a <span className="font-medium text-ink">{email}</span>
+      <p className="mt-3 text-[13px] text-system-600">
+        Enviamos un código a <span className="font-medium text-system-900">{email}</span>
       </p>
 
       <div className="my-5 flex gap-1.5">
-        <div className="h-1 flex-1 rounded-pill bg-accent" />
-        <div className="h-1 flex-1 rounded-pill bg-accent" />
-        <div className="h-1 flex-1 rounded-pill bg-line" />
-        <div className="h-1 flex-1 rounded-pill bg-line" />
+        {Array.from({ length: PASOS_DEL_REGISTRO }, (_, i) => (
+          <div key={i} className={`h-1 flex-1 rounded-pill ${i < 2 ? "bg-brand-600" : "bg-system-200"}`} />
+        ))}
       </div>
 
-      <div className="mb-5 rounded-lg bg-warn-tint p-4 text-left text-[12.5px] leading-relaxed text-warn">
+      <div className="mb-5 rounded-lg bg-warning-50 p-4 text-left text-[12.5px] leading-relaxed text-warning-800">
         Tu cuenta permanece inactiva y no puedes participar en campañas hasta
         completar este paso.
       </div>
 
       <form onSubmit={handleSubmit}>
-        <p className="mb-2 text-left text-[13px] font-medium text-ink">Código de 6 dígitos</p>
+        <p className="mb-2 text-left text-[13px] font-medium text-system-900">Código de 6 dígitos</p>
         <div className="mb-2 flex justify-center gap-2">
           {digits.map((digit, i) => (
             <input
@@ -202,17 +214,17 @@ function VerificarForm() {
               inputMode="numeric"
               maxLength={1}
               disabled={expired || attemptsLeft <= 0}
-              className="h-12 w-11 rounded border border-line-2 text-center text-lg font-semibold text-ink outline-none focus:border-accent disabled:opacity-50"
+              className="h-12 w-11 rounded border border-system-300 text-center text-lg font-semibold text-system-900 outline-none focus:border-brand-600 disabled:opacity-50"
             />
           ))}
         </div>
 
-        <div className="mb-2 flex justify-between text-[12px] text-ink-3">
+        <div className="mb-2 flex justify-between text-[12px] text-system-500">
           <span>{expired ? "Código expirado" : `Expira en ${formatRemaining(remainingMs)}`}</span>
           <span>Intentos: {attemptsLeft} de {MAX_ATTEMPTS}</span>
         </div>
 
-        {error && <p className="mb-3 text-left text-[12px] text-danger">{error}</p>}
+        {error && <p className="mb-3 text-left text-[12px] text-error-700">{error}</p>}
 
         <Button
           variant="primary"
@@ -227,13 +239,17 @@ function VerificarForm() {
           type="button"
           className="mt-2.5 w-full"
           onClick={handleResend}
-          disabled={resending}
+          disabled={resending || segundosParaReenviar > 0}
         >
-          {resending ? "Enviando..." : "Reenviar código"}
+          {resending
+            ? "Enviando..."
+            : segundosParaReenviar > 0
+              ? `Reenviar código (${formatRemaining(segundosParaReenviar * 1000)})`
+              : "Reenviar código"}
         </Button>
       </form>
 
-      <p className="mt-5 text-[12px] text-ink-3">
+      <p className="mt-5 text-[12px] text-system-500">
         Si no lo encuentras, revisa la carpeta de correo no deseado.
       </p>
     </div>

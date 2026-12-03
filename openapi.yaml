@@ -37,6 +37,8 @@ tags:
   - name: Aportes
   - name: Usuarios
   - name: Revisiones y notificaciones
+  - name: Progreso
+    description: Gamificación (Andrey). Por ahora solo están aquí las rutas del enfoque y de la clasificación (2026-11-26).
   - name: Datos abiertos
 
 security:
@@ -48,6 +50,11 @@ paths:
     post:
       tags: [Auth]
       summary: Iniciar sesión con correo y contraseña
+      description: |
+        Desde el 2026-11-20 ya no bloquea la cuenta en la BD (antes 5 fallos daban 423 "Cuenta bloqueada"
+        solo con correos que tienen cuenta). El bloqueo es por el correo escrito, exista o no la cuenta:
+        5 fallos del mismo correo desde la misma IP, o 50 desde cualquier IP, en 15 minutos → 429 con el
+        mismo texto. Recuperar la contraseña lo quita. Además, el tope de 30 fallos por IP.
       security: []
       requestBody:
         required: true
@@ -72,12 +79,29 @@ paths:
                   data: { $ref: "#/components/schemas/User" }
                   bajaCancelada: { type: boolean, description: "true si la cuenta tenía una baja en curso: iniciar sesión la canceló" }
         "400": { $ref: "#/components/responses/BadRequest" }
+        "429": { $ref: "#/components/responses/LimitePorIp" }
         "401":
           description: Correo o contraseña incorrectos, correo inexistente o cuenta solo de Google (misma respuesta para no revelar qué correos existen)
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
         "403":
-          description: Cuenta suspendida, baneada o sin verificar (en ese caso guarda `pending_verification_id`)
+          description: Cuenta suspendida, baneada o sin verificar (en ese caso guarda `verificacion_pendiente` con una ficha nueva y manda código si pasa la espera y el tope por hora)
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
+  /api/csp-reporte:
+    post:
+      tags: [Auth]
+      summary: Reporte de la CSP (lo manda el navegador)
+      description: |
+        Destino de `report-uri` de la CSP de las páginas (2026-11-20, lib/csp.ts). Acepta el formato
+        viejo `{ "csp-report": {...} }` y el de la Reporting API (`[{ body: {...} }]`); solo escribe
+        "CSP bloqueó ..." en el log del servidor. Tope de 100 por IP en 15 minutos; siempre 204.
+      security: []
+      requestBody:
+        content:
+          application/csp-report: { schema: { type: object } }
+          application/json: { schema: { type: object } }
+      responses:
+        "204": { description: Recibido }
 
   /api/auth/logout:
     post:
@@ -105,7 +129,7 @@ paths:
     get:
       tags: [Auth]
       summary: Consultar la verificación de correo pendiente
-      description: Usa la cookie `pending_verification_id` que dejan el registro o el login.
+      description: Usa la cookie `verificacion_pendiente` (ficha al azar) que dejan el registro o el login.
       security: [pendingVerificationCookie: []]
       responses:
         "200": { description: Datos de la verificación pendiente }
@@ -126,12 +150,14 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Message" }
         "400": { $ref: "#/components/responses/BadRequest" }
+        "429": { $ref: "#/components/responses/LimitePorIp" }
         "404": { $ref: "#/components/responses/NotFound" }
 
   /api/auth/verificar/reenviar:
     post:
       tags: [Auth]
       summary: Reenviar el código de verificación
+      description: Hay 30 s de espera entre códigos y 5 por hora como máximo (2026-11-20). Fuera de eso responde 429 y el último código sigue valiendo, sin reiniciar sus intentos.
       security: [pendingVerificationCookie: []]
       responses:
         "200":
@@ -146,7 +172,90 @@ paths:
                     type: object
                     properties:
                       expiresAt: { type: string, format: date-time }
+                      resendAvailableAt: { type: string, format: date-time, description: Desde cuándo se puede pedir otro }
         "404": { $ref: "#/components/responses/NotFound" }
+        "429":
+          description: Aún no pasan 30 s desde el último código o ya van 5 en la hora
+          headers:
+            Retry-After: { schema: { type: integer } }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error: { type: string }
+                  esperaSegundos: { type: integer }
+                  data:
+                    type: object
+                    properties:
+                      resendAvailableAt: { type: string, format: date-time }
+
+  /api/auth/recuperar:
+    post:
+      tags: [Auth]
+      summary: Pedir el código para recuperar la contraseña
+      description: |
+        Sin sesión. Responde lo mismo exista o no la cuenta; si existe, genera un código de 6 dígitos
+        (vence en 15 minutos, 3 intentos) y lo envía por correo después de responder. A una misma cuenta
+        se le envía como máximo un código cada 30 segundos (los pedidos de antes se ignoran en silencio; usar el código reinicia la espera).
+        Una cuenta solo de Google también lo recibe y con él crea su contraseña.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+            example: { email: persona@correo.com }
+      responses:
+        "200":
+          description: Pedido recibido (no indica si el correo tiene cuenta)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message: { type: string }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "429": { $ref: "#/components/responses/LimitePorIp" }
+
+  /api/auth/recuperar/restablecer:
+    post:
+      tags: [Auth]
+      summary: Cambiar la contraseña con el código del correo
+      description: |
+        Sin sesión. Si el código es correcto guarda la contraseña nueva (mismas reglas que el registro),
+        quita el bloqueo por intentos fallidos, marca el correo como verificado, cierra todas las sesiones
+        de la cuenta y quita sus avisos push. No abre sesión. Todo código inválido, vencido o agotado
+        (y un correo sin cuenta) da el mismo error 400.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, codigo, nueva]
+              properties:
+                email: { type: string, format: email }
+                codigo: { type: string, pattern: "^\\d{6}$" }
+                nueva: { type: string, format: password }
+            example: { email: persona@correo.com, codigo: "123456", nueva: "Nueva#2026" }
+      responses:
+        "200":
+          description: Contraseña cambiada
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok: { type: boolean }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "429": { $ref: "#/components/responses/LimitePorIp" }
 
   /api/auth/google:
     get:
@@ -197,6 +306,16 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "429": { description: Demasiados intentos }
+    delete:
+      tags: [Auth]
+      summary: Cerrar la sesión del SuperUsuario
+      description: |
+        Borra la sesión de la cookie `root_session_token` y la cookie. Se registra en `audit_log` como
+        `root.salida`. Sin sesión vigente también responde 204. No invalida un token Bearer de
+        `POST /api/auth/root/token`: ese vence solo a las 2 horas.
+      security: []
+      responses:
+        "204": { description: Sesión raíz cerrada }
 
   /api/auth/root/token:
     post:
@@ -241,7 +360,11 @@ paths:
     post:
       tags: [Usuarios]
       summary: Registro de cuenta
-      description: Envía el código de verificación por correo y guarda la cookie `pending_verification_id`.
+      description: |
+        Envía el código de verificación por correo y guarda la cookie `verificacion_pendiente` (ficha al azar).
+        Desde el 2026-11-20 responde igual si el correo ya tiene cuenta (antes 409): misma respuesta y
+        misma cookie, con una ficha señuelo donde ningún código sirve, y a quien es dueño del correo le
+        llega un aviso para entrar o recuperar la contraseña. Los correos salen después de responder.
       security: []
       requestBody:
         required: true
@@ -251,26 +374,28 @@ paths:
       responses:
         "201": { $ref: "#/components/responses/Message" }
         "400": { $ref: "#/components/responses/BadRequest" }
-        "409":
-          description: El correo ya está registrado
-          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "429": { $ref: "#/components/responses/LimitePorIp" }
     get:
       tags: [Usuarios]
       summary: Listar los usuarios del sistema (SuperUsuario) o buscar candidatos a revisor
       description: |
         - **SuperUsuario** (token `rootBearer` o cookie de /root): todos los usuarios del sistema,
-          20 por página, del más reciente al más antiguo. Filtros opcionales: `q`, `rol`, `estado`, `pagina`.
-        - **Usuario** (`session_token`): buscador de "agregar revisor". Exige `campanaId` (y ser su
-          creador); busca por nombre (3+ letras) o correo exacto, entre cuentas verificadas, hasta 10
-          resultados con el correo oculto.
+          20 por página, del más reciente al más antiguo. Filtros opcionales: `q`, `rol`, `estado`, `organizacion`,
+          `especialidad` (2026-11-29) y `pagina`.
+        - **Usuario** (`session_token`): lista de "agregar revisor". Exige `campanaId` (y ser su
+          creador). Sin `q`, todas las cuentas verificadas (menos la suya), 30 por página por nombre;
+          `q` filtra por nombre y apellidos desde la primera letra (sin importar acentos), o por correo
+          solo si es completo y exacto. El correo siempre va oculto.
       security:
         - rootBearer: []
         - sessionCookie: []
       parameters:
-        - { name: q, in: query, required: false, schema: { type: string }, description: "SuperUsuario: nombre, apellidos, correo o id. Usuario: nombre o correo" }
-        - { name: rol, in: query, required: false, schema: { type: string, enum: [usuario, supervisor, revisor] }, description: Solo SuperUsuario }
+        - { name: q, in: query, required: false, schema: { type: string }, description: "SuperUsuario: nombre, apellidos, correo o id. Usuario: parte del nombre y apellidos, o el correo completo" }
+        - { name: rol, in: query, required: false, schema: { type: string, enum: [usuario, supervisor, revisor, sin_creador, sin_aportador] }, description: "Solo SuperUsuario. sin_creador y sin_aportador (2026-11-22): a quien le quitaron ese rol" }
+        - { name: organizacion, in: query, required: false, schema: { type: string }, description: "Solo SuperUsuario (2026-11-22): nombre de la organización del perfil, sin importar mayúsculas; __ninguna para quien no tiene" }
+        - { name: especialidad, in: query, required: false, schema: { type: string }, description: "Solo SuperUsuario (2026-11-29): nombre de la especialidad del perfil, sin importar mayúsculas; __ninguna para quien no tiene" }
         - { name: estado, in: query, required: false, schema: { type: string, enum: [ACTIVA, CON_STRIKES, SUSPENDIDA, BANEADA] }, description: Solo SuperUsuario }
-        - { name: pagina, in: query, required: false, schema: { type: integer, minimum: 1, default: 1 }, description: Solo SuperUsuario }
+        - { name: pagina, in: query, required: false, schema: { type: integer, minimum: 1, default: 1 }, description: "SuperUsuario: 20 por página. Usuario: 30 por página" }
         - { name: campanaId, in: query, required: false, schema: { type: integer }, description: Solo usuario (obligatorio para él) }
       responses:
         "200":
@@ -290,10 +415,20 @@ paths:
                             id: { type: string }
                             nombre: { type: string, description: Nombre y apellidos }
                             correo: { type: string }
+                            organizacion: { type: [string, "null"], description: "La de su perfil (2026-11-22)" }
+                            especialidad: { type: [string, "null"], description: "La de su perfil (2026-11-29)" }
                             rol: { type: string, description: "Rol principal, legible" }
                             roles: { type: array, items: { type: string } }
                             estado: { type: string, enum: [ACTIVA, CON_STRIKES, SUSPENDIDA, BANEADA] }
                             strikes: { type: integer }
+                            avatar:
+                              type: object
+                              description: "Ícono del perfil (2026-11-26): iniciales (avatar null), ícono predefinido o foto. Con foto, la sirve GET /api/usuarios/{id}/avatar?v=<version>"
+                              properties:
+                                usuarioId: { type: string }
+                                nombre: { type: string }
+                                avatar: { type: [string, "null"], enum: [masculino, femenino, otro, foto, null] }
+                                version: { type: [string, "null"], description: "Solo con foto; cambia con cada foto nueva" }
                       pagina: { type: integer }
                       porPagina: { type: integer }
                       total: { type: integer }
@@ -311,6 +446,9 @@ paths:
                             apellidos: { type: string }
                             emailOculto: { type: string, example: "an***@correo.com" }
                             role: { type: array, items: { type: string } }
+                      total: { type: integer, description: Cuántos coinciden en total }
+                      pagina: { type: integer }
+                      hayMas: { type: boolean }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -344,6 +482,11 @@ paths:
     patch:
       tags: [Usuarios]
       summary: Editar el propio perfil
+      description: |
+        Las llaves que no se mandan no se tocan. `intereses` son temáticas del catálogo
+        (`GET /api/tematicas`); una que no existe responde 400 (desde el 2026-10-20 ya no se da de
+        alta). Máximo 20. Una temática oculta o pendiente solo se conserva si ya estaba en el perfil. `interesesTexto` es lo que la persona escribió
+        sobre sus gustos (máx. 500; "" lo borra): de ahí la app saca los intereses.
       requestBody:
         required: true
         content:
@@ -355,10 +498,25 @@ paths:
                 apellidos: { type: string }
                 state: { type: string }
                 city: { type: string }
-                specialty: { type: string }
-                intereses: { type: array, items: { type: string } }
+                specialty: { type: string, description: "Del catálogo o nueva (entra al catálogo); 400 si no pasa la validación" }
+                organizacion: { type: string, maxLength: 160, description: "Organización a la que pertenece (2026-10-26), opcional; \"\" la borra. Del catálogo o nueva (entra al catálogo)" }
+                intereses: { type: array, items: { type: string }, maxItems: 20 }
+                interesesTexto: { type: string, maxLength: 500 }
+                etiquetas:
+                  type: array
+                  maxItems: 20
+                  items: { type: integer }
+                  description: Ids de subtemáticas (GET /api/etiquetas) de las temáticas que quedan en `intereses`; las demás se descartan (2026-10-27).
+                tematicasNuevas:
+                  type: array
+                  items: { type: string }
+                  description: >-
+                    Temáticas que la persona propone porque no estaban (2026-10-29); también van en `intereses`.
+                    Las que no existen se dan de alta pendientes hasta que el SuperUsuario las revisa (máximo 3
+                    pendientes por persona; 400 si un nombre no pasa la validación). Desde el 2026-11-11, una que se parece a una existente (por nombre o significado: "Medioambiente", "Ecología") no se propone: se cambia por la existente, también en `intereses`.
+            example: { interesesTexto: "Me gusta andar en bici y la fotografía", intereses: [Movilidad, Cultura] }
       responses:
-        "200": { description: Perfil actualizado }
+        "200": { description: Perfil actualizado (con `intereses` ya con el nombre del catálogo) }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -369,7 +527,7 @@ paths:
       summary: Pedir la baja de la propia cuenta
       description: |
         Solo la cuenta propia. Exige `confirmacion: "ELIMINAR"` y, si la cuenta tiene contraseña,
-        `contrasena` (una equivocada suma al bloqueo del login, 423 al llegar a 5). Las cuentas de
+        `contrasena` (una equivocada suma al bloqueo de la cuenta, 423 al llegar a 5; desde el 2026-11-20 el login ya no usa ese bloqueo). Las cuentas de
         Google no la mandan. Efectos inmediatos: se cierran todas las sesiones, las campañas propias
         activas o pausadas se finalizan y las que no tienen aportes (y no están finalizadas) se borran.
         A los 30 días se aplica `destino` a los aportes y la cuenta se vacía de datos personales;
@@ -409,9 +567,68 @@ paths:
           description: Demasiados intentos fallidos; la cuenta está bloqueada temporalmente
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
 
+  /api/usuarios/{id}/contrasena/codigo:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    post:
+      tags: [Usuarios]
+      summary: Enviar el código para poner contraseña con la sesión abierta
+      description: |
+        Solo la cuenta propia (403 con otro id). Es lo que usa /cuenta para cambiar la contraseña sin
+        pedir la actual, o para crearla en una cuenta de Google. Manda al correo
+        de la cuenta un código de 6 dígitos (vence en 15 minutos, 3 intentos). Como máximo uno cada
+        30 segundos (429 con `Retry-After`; el código anterior sigue sirviendo).
+      responses:
+        "200":
+          description: Código enviado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: object, properties: { email: { type: string } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { description: Ya se envió un código hace menos de 30 segundos, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+
   /api/usuarios/{id}/contrasena:
     parameters:
       - $ref: "#/components/parameters/Id"
+    post:
+      tags: [Usuarios]
+      summary: Poner la contraseña con el código del correo
+      description: |
+        Solo la cuenta propia. Con el código de `POST /api/usuarios/{id}/contrasena/codigo` y la
+        contraseña (mismas reglas que el registro). Una cuenta de Google la crea (desde entonces entra
+        con correo y contraseña o con Google); una con contraseña la cambia sin escribir la actual. Las
+        sesiones abiertas se conservan. Todo código inválido, vencido o agotado da el mismo 400. Se
+        registra en audit_log como `usuario.contrasena_crear` o `usuario.contrasena_cambiar` (con `conCodigo`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [codigo, nueva]
+              properties:
+                codigo: { type: string, pattern: "^\\d{6}$" }
+                nueva: { type: string, format: password }
+      responses:
+        "200":
+          description: Contraseña guardada
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok: { type: boolean }
+                      creoContrasena: { type: boolean, description: true si la cuenta no tenía contraseña }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
     patch:
       tags: [Usuarios]
       summary: Cambiar la propia contraseña
@@ -419,8 +636,9 @@ paths:
         Solo la cuenta propia (403 con otro id) y solo si tiene contraseña (400 si es de Google).
         `nueva` debe tener 8 caracteres o más (y como máximo 72 bytes), una mayúscula, un número y
         un carácter especial, y ser distinta de `actual`. Una `actual` equivocada suma un intento
-        fallido al mismo contador del login: con 5 la cuenta queda bloqueada 15 minutos (423).
+        fallido al contador de la cuenta: con 5 queda bloqueada 15 minutos para este cambio y la baja (423). Desde el 2026-11-20 el login ya no usa ese contador.
         Las sesiones abiertas se conservan. Se registra en audit_log como `usuario.contrasena_cambiar`.
+        Desde el 2026-10-07 ninguna pantalla lo usa (/cuenta cambia con código); queda para clientes de la API.
       requestBody:
         required: true
         content:
@@ -450,19 +668,82 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
 
+  /api/usuarios/{id}/avatar:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    get:
+      tags: [Usuarios]
+      summary: Foto de perfil (propia, de la tabla de líderes o para el SuperUsuario)
+      description: |
+        JPEG cuadrado de 256 px. La de la cuenta propia y, desde el 2026-11-12, la de cualquier persona
+        que salga en la tabla de líderes (sin baja ni sanción bloqueante, con un aporte aprobado o XP),
+        también sin sesión. Desde el 2026-11-26, con sesión raíz (cookie o `rootBearer`), la de cualquier
+        cuenta: la muestra el directorio del SuperUsuario. De cualquier otra cuenta responde 404, igual que si no tuviera foto. 404
+        también si la cuenta usa las iniciales o un ícono predefinido. La app la pide con `?v=<versión>`,
+        que cambia con cada foto nueva: la propia se guarda en caché un año y la de otra persona una hora.
+      responses:
+        "200":
+          description: La foto
+          content:
+            image/jpeg:
+              schema: { type: string, format: binary }
+        "404": { $ref: "#/components/responses/NotFound" }
+    put:
+      tags: [Usuarios]
+      summary: Cambiar el ícono del perfil
+      description: |
+        Solo la cuenta propia. Las iniciales, un ícono predefinido o una foto propia. La foto (JPG o PNG
+        de hasta 5 MB, se revisa su firma) se recorta a 256 px y se guarda sin metadatos en MinIO
+        (`perfiles/<id>/`). Elegir otra opción borra la foto anterior.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [avatar]
+              properties:
+                avatar:
+                  type: string
+                  enum: [iniciales, masculino, femenino, otro, foto]
+                file:
+                  type: string
+                  format: binary
+                  description: Obligatorio con `avatar=foto`. .jpg, .jpeg o .png, máximo 5 MB
+      responses:
+        "200":
+          description: Ícono actualizado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message: { type: string }
+                  data:
+                    type: object
+                    properties:
+                      usuarioId: { type: integer }
+                      nombre: { type: string }
+                      avatar: { type: [string, "null"], enum: [masculino, femenino, otro, foto, null] }
+                      version: { type: [string, "null"], description: Va en la URL de la foto }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
   # ---------------------------------------------------------------- Campañas
   /api/campanas:
     get:
       tags: [Campañas]
       summary: Listar campañas
-      description: Usa uno de los filtros a la vez. Sin filtros lista las campañas visibles.
+      description: "Usa uno de los filtros a la vez. Sin filtros (y con `id`) solo devuelve lo que quien consulta puede ver (`lib/campanas/visibilidad.ts`, 2026-10-20): cualquiera ve las activas, pausadas y finalizadas; el creador, las suyas; un supervisor, además las que están en revisión y las que supervisa; el revisor aceptado, esa campaña; la sesión raíz, todas. Con `id` de una que no puede ver responde 404."
       security: []
       parameters:
-        - { name: id, in: query, schema: { type: integer }, description: "Una sola campaña. La respuesta trae además `viewer: { isCreator, isMySupervision, baneado }` (`baneado`: el creador te baneó de esta campaña)" }
+        - { name: id, in: query, schema: { type: integer }, description: "Una sola campaña. La respuesta trae `viewer`; sin sesión (o con una vencida) trae `conSesion: false`, `aporteSinCuenta` (true si está activa, permite aportes sin cuenta y aún cabe otro anónimo: la ficha lleva a /participa/{id}) y `topeAnonimoLleno` (el aviso si el tope del 10% de la meta ya se llenó; si no, null). No crea ni renueva el enlace del creador." }
         - { name: available, in: query, schema: { type: boolean }, description: Campañas en las que puedo aportar (excluye aquellas de las que el creador me baneó) }
-        - { name: mine, in: query, schema: { type: boolean }, description: Campañas que creé (requiere sesión) }
+        - { name: mine, in: query, schema: { type: boolean }, description: "Campañas que creé (requiere sesión); incluye `canDelete` para indicar si la campaña no tiene aportes." }
         - { name: supervised, in: query, schema: { type: boolean }, description: Campañas que superviso (requiere sesión) }
         - { name: misAportes, in: query, schema: { type: boolean }, description: "Campañas donde aporté, con `myContributionsCount`" }
+        - { name: paraTi, in: query, schema: { type: boolean }, description: "Pide sesión. 'Campañas para ti' (2026-10-27): hasta 3 activas de otros, primero de sus intereses, luego de su estado y luego las más concurridas. Otra forma: `{ id, nombre, tematica, aprobados, meta, participantes, motivo: interes | estado | popular }`" }
       responses:
         "200":
           description: Campañas
@@ -478,9 +759,13 @@ paths:
       tags: [Campañas]
       summary: Crear campaña
       description: |
-        Exige sesión: la campaña es de quien la crea. `status` solo `borrador` (por defecto) o
-        `en_revision`; con 5 campañas activas, solo `borrador`. Contadores, XP, `isSpecial` y
-        `hasReviewerAssigned` del body se ignoran.
+        Exige sesión, el rol de creador de campaña (2026-11-22: toda cuenta lo tiene y el SuperUsuario
+        puede quitarlo; sin él, 403) y una organización no vacía en el perfil; sin ella responde 403, incluso al
+        crear borradores. La campaña es de quien la crea. `status` solo `borrador` (por defecto) o
+        `en_revision`; con 5 campañas en revisión del creador, solo `borrador`. El máximo por persona de un tipo
+        (`cuotaPorTipo`) no puede pasar del límite de ese tipo (`limitePorTipo`): 400. Contadores, XP, `isSpecial` y
+        `hasReviewerAssigned` del body se ignoran. La fecha de inicio y la de fin usan la hora de
+        Tepic del momento de creación; `startTime` y `endTime` enviados por clientes anteriores se ignoran.
       requestBody:
         required: true
         content:
@@ -490,6 +775,7 @@ paths:
         "201": { $ref: "#/components/responses/CampaignResult" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
 
   /api/campanas/{id}:
     parameters:
@@ -497,6 +783,7 @@ paths:
     get:
       tags: [Campañas]
       summary: Detalle de campaña
+      description: "Pública solo si está activa, pausada o finalizada; en otro estado, solo para el creador, los supervisores (en revisión o la que supervisa), su revisor aceptado o la sesión raíz. Al resto le responde 404 (lib/campanas/visibilidad.ts, 2026-10-20)."
       security: []
       responses:
         "200":
@@ -511,10 +798,16 @@ paths:
                     type: object
                     properties:
                       isCreator: { type: boolean }
+                      isMySupervision: { type: boolean }
+                      baneado: { type: boolean }
+                      motivoDeBaneo: { type: [string, "null"] }
+                      sinRolDeAportador: { type: boolean, description: "El SuperUsuario te quitó el rol de aportador (2026-11-22): no puedes inscribirte ni aportar" }
+                      yaReportada: { type: boolean, description: "Ya reportaste esta campaña (POST /api/campanas/{id}/reportar)" }
         "404": { $ref: "#/components/responses/NotFound" }
     put:
       tags: [Campañas]
       summary: Editar campaña completa (solo el creador)
+      description: Solo en borrador, en revisión o rechazada. Sin el rol de creador de campaña (2026-11-22), `status` `en_revision` sobre un borrador o una rechazada da 403.
       requestBody:
         required: true
         content:
@@ -532,8 +825,41 @@ paths:
       description: |
         - **Creador:** manda solo los campos a cambiar (mismos nombres que `CampaignInput`).
           Los campos permitidos dependen del estado actual; una campaña `finalizada` es de solo lectura.
-        - **Supervisor:** `{ "action": "tomar" }` para tomarla, o
-          `{ "action": "aceptada" | "rechazada" | "reportada", "motivo": "..." }` para decidir.
+          `aceptada` y `activa`: solo `goalContributions`, `endDate` y `endTime`. `pausada` (2026-10-22): además
+          `name`, `description`, `tematica`, `dataTypes`, `quotaPerUser`, `startDate`, `startTime`,
+          `organizer`, `proposito`, `checklistSecciones`, `todoElPais` y la ubicación. Si la pausó el creador hay que mandar
+          todos los campos: pasa a `en_revision` en la misma petición (400 con 5 en revisión o con el cierre vencido), salvo con `status` `activa` o `pausada` y solo
+          `goalContributions`, `metaPorTipo`, `limitePorTipo`, `endDate` y `endTime`: se guarda sin revisión (2026-11-06). Si la pausó la supervisión admite cambios parciales, sigue
+          pausada y se avisa a su supervisor (`status: "en_revision"` da 403); solo la supervisión la reanuda, tras esos ajustes.
+          Sin el rol de creador de campaña (2026-11-22), enviar a revisión un borrador o una rechazada da 403; lo demás
+          (editar la que ya está en revisión, pausar, reanudar, finalizar, ediciones de una pausada o programada) sigue igual.
+        - **Pausar y reanudar (solo el creador):** `{ "status": "pausada" }` sobre una `activa` y
+          `{ "status": "activa" }` sobre una `pausada`, sin otros campos (o con los de arriba). Una pausada no recibe aportes
+          ni aparece en las listas públicas. Reanudar da 400 si la fecha de cierre que queda ya pasó (la de la petición, si llega)
+          y también si su inicio todavía no llega: entonces se programa
+          con `{ "status": "aceptada" }` (vuelve a "aceptada" y se activa sola a su hora; 400 si el inicio ya
+          llegó, mismas condiciones de cierre). Si la pausó la supervisión, el creador no la reanuda
+          ni la programa (403).
+        - **Datos abiertos (supervisor de una campaña terminada):** `{ "action": "publicar_datos" }` (400 sin aportes
+          aprobados) o `{ "action": "no_publicar_datos", "motivo": "..." }`; 409 si ya se decidió o si ya hay un
+          ticket esperando. Desde el 2026-11-24 no se aplica: queda como ticket para el SuperUsuario y responde
+          `ticket: true` (la campaña trae `datosAbiertos.ticket` con lo pedido).
+        - **Supervisor:** `{ "action": "tomar" }` para tomarla, o `{ "action": "aceptada" }` (400 si su fecha de cierre ya pasó) /
+          `{ "action": "rechazada", "motivoDeLista": "...", "motivo": "...", "sancion": { "tipo": "...", "dias": 2 } }`
+          para decidir. Al rechazar: `motivoDeLista` (uno de los motivos de reportar campaña u "Otro") y/o `motivo`
+          (explicación, hasta 500; obligatoria con "Otro" y con "Ya existe una campaña similar"). Con "Ya existe una
+          campaña similar" (2026-11-11), `similares`: ids de las campañas a las que se parece, de las de
+          `GET /api/campanas/{id}/similares` (al menos una si hay; 400 si alguna no está entre ellas); el motivo
+          las nombra y el creador las ve en el rechazo. `sancion` es opcional: `STRIKE` (aviso, sigue la escala),
+          `SUSPENSION_TEMPORAL` con `dias` 2 o 7, o `BANEO_DE_CAMPANA`; deja un reporte ya resuelto en la
+          bandeja de la supervisión. `reportada` ya no se acepta (2026-10-16).
+          Al aceptar (2026-11-30): `notaParaCreador` (opcional, hasta 1000; llega al creador en el aviso) y
+          `campanaRelacionadaId` (opcional; debe estar entre `GET /api/campanas/{id}/similares`, si no 400).
+          409 si la campaña dejó de estar en revisión mientras tanto.
+        - **Supervisor que la supervisa (2026-10-15):** `{ "action": "pausar" | "finalizar", "motivo": "..." }`
+          (motivo obligatorio, hasta 500 caracteres) sobre una activa (pausar) o activa/pausada (finalizar), y
+          `{ "action": "reanudar" }` sobre una que pausó la supervisión. Avisa al creador con el motivo.
+          409 si la campaña cambió de estado mientras tanto.
       requestBody:
         required: true
         content:
@@ -545,14 +871,200 @@ paths:
                   title: Acción de supervisor
                   required: [action]
                   properties:
-                    action: { type: string, enum: [tomar, aceptada, rechazada, reportada] }
-                    motivo: { type: string }
+                    action: { type: string, enum: [tomar, aceptada, rechazada, pausar, reanudar, finalizar] }
+                    motivo: { type: string, maxLength: 500 }
+                    motivoDeLista: { type: string, description: "Solo al rechazar: motivo de la lista." }
+                    notaParaCreador: { type: string, maxLength: 1000, description: "Solo al aceptar: mensaje opcional para el creador." }
+                    campanaRelacionadaId: { type: string, pattern: '^\d{1,9}$', description: "Solo al aceptar: campaña relacionada opcional, una de las similares." }
+                    similares:
+                      type: array
+                      items: { type: string, pattern: '^\d{1,9}$' }
+                      description: 'Solo al rechazar con "Ya existe una campaña similar": ids de las campañas a las que se parece.'
+                    sancion:
+                      type: object
+                      description: Solo al rechazar. Sanción al creador.
+                      required: [tipo]
+                      properties:
+                        tipo: { type: string, enum: [STRIKE, SUSPENSION_TEMPORAL, BANEO_DE_CAMPANA] }
+                        dias: { type: integer, enum: [2, 7], description: Solo con SUSPENSION_TEMPORAL. }
             examples:
               finalizar: { value: { status: finalizada } }
+              pausar: { value: { status: pausada } }
+              reanudar: { value: { status: activa } }
+              programar: { value: { status: aceptada } }
               tomar: { value: { action: tomar } }
-              rechazar: { value: { action: rechazada, motivo: La campaña no cumple los lineamientos } }
+              aceptarConMensaje: { value: { action: aceptada, notaParaCreador: Hay una campaña parecida que puede servirte de referencia, campanaRelacionadaId: "12" } }
+              rechazar: { value: { action: rechazada, motivoDeLista: Pide datos personales o sensibles, motivo: Pide la CURP de cada participante } }
+              rechazarPorSimilar: { value: { action: rechazada, motivoDeLista: Ya existe una campaña similar, motivo: Las dos piden fotos de baches en Tepic, similares: ["12"] } }
+              rechazarConSancion: { value: { action: rechazada, motivoDeLista: Engaño o fraude, pide datos para otro fin, sancion: { tipo: SUSPENSION_TEMPORAL, dias: 2 } } }
+              pausarComoSupervisor: { value: { action: pausar, motivo: Pide datos personales en la descripción } }
+              reanudarComoSupervisor: { value: { action: reanudar } }
       responses:
         "200": { $ref: "#/components/responses/CampaignResult" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: La campaña cambió de estado mientras tanto (pausar, reanudar o finalizar de la supervisión)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+    delete:
+      tags: [Campañas]
+      summary: Eliminar una campaña sin aportes (solo el creador)
+      description: |
+        Elimina la campaña y sus registros relacionados. Solo se permite si aún no tiene aportes,
+        sin importar su estado. La operación se verifica dentro de una transacción y queda en
+        `audit_log` como `campana.eliminar`. La interfaz de usuario ofrece esta acción únicamente
+        en «Mis campañas» y pide confirmación.
+      responses:
+        "200":
+          description: Campaña eliminada
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message: { type: string, example: Campaña eliminada }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: La campaña ya recibió aportes y no se puede eliminar
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /api/campanas/{id}/reportar:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    post:
+      tags: [Campañas]
+      summary: Reportar una campaña (cualquier persona con sesión, salvo el creador)
+      description: |
+        El reporte va contra quien creó la campaña y llega a la bandeja del SuperUsuario (/reportes),
+        que lo descarta o lo confirma con un aviso (escala: mensaje, 2 días, 7 días, baneo y lista negra),
+        que queda en el registro de sanciones. El creador no se entera del reporte ni sabe quién lo hizo. Motivo de la lista y/o descripción (al menos
+        uno). Uno por persona y campaña. Un borrador responde 404. Bitácora `campana.reportar`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                motivo:
+                  type: string
+                  enum:
+                    - Contenido ofensivo o inapropiado
+                    - "Engaño o fraude: pide datos para otro fin"
+                    - Pide datos personales o sensibles
+                    - Información falsa o engañosa
+                    - Spam o publicidad
+                    - Pone en riesgo a quien participa
+                descripcion: { type: string, maxLength: 500 }
+      responses:
+        "201": { $ref: "#/components/responses/Message" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: Ya reportaste esta campaña
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
+  /api/usuarios/{id}/preferencias:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    patch:
+      tags: [Usuarios]
+      summary: Preferencias de notificaciones (cuenta propia)
+      description: |
+        Una o varias de las opciones de "Comunicación y notificaciones" (booleanos), incluido el interruptor
+        general `notificaciones` (2026-10-19). Cualquier otra llave o un valor que no sea booleano da 400.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              additionalProperties: false
+              properties:
+                avisosCampanasNuevas: { type: boolean, description: Campañas nuevas y especiales por temática y zona }
+                avisosAportes: { type: boolean, description: Aporte aceptado o rechazado }
+                recordatorioSemanal: { type: boolean, description: "Lunes 9:00: cuota pendiente" }
+                resumenMensual: { type: boolean, description: "Día 1, 9:00: resumen del mes" }
+                notificaciones: { type: boolean, description: "Interruptor general: false = ninguna notificación salvo rol, sanciones e invitación de revisor" }
+      responses:
+        "200": { description: Guardado }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/campanas/{id}/especial:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    put:
+      tags: [Campañas]
+      summary: Hacer especial o cambiar sus incentivos
+      description: |
+        Solo el creador y solo con la campaña `activa` o `pausada`. El periodo va dentro de la
+        vigencia de la campaña y no puede haber terminado; multiplicador de 1 a 3; insignia opcional
+        (solo el nombre, hasta 40 caracteres). El bono por cuota (300 XP) es fijo. Guarda la
+        configuración: otorgar el XP lo hace la gamificación.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [inicio, fin, multiplicador]
+              properties:
+                inicio: { type: string, format: date }
+                fin: { type: string, format: date }
+                multiplicador: { type: integer, minimum: 1, maximum: 3 }
+                insignia: { type: string, maxLength: 40 }
+            example: { inicio: "2026-10-15", fin: "2026-10-22", multiplicador: 2, insignia: Guardián verde }
+      responses:
+        "200": { description: Campaña especial publicada, content: { application/json: { schema: { type: object, properties: { message: { type: string } } } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      tags: [Campañas]
+      summary: Quitar los incentivos
+      responses:
+        "200": { description: Se quitaron los incentivos, content: { application/json: { schema: { type: object, properties: { message: { type: string } } } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/campanas/{id}/inscripcion:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    post:
+      tags: [Campañas]
+      summary: Inscribirse a la campaña para aportar
+      description: |
+        Acepta una sola vez el acuerdo de confirmación (el aporte corresponde a la campaña y no
+        tiene contenido inadecuado) y el de uso del aporte (se usa para la campaña y, si se
+        aprueba, se publica como dato abierto CC BY 4.0 sin nombre ni correo). POST /api/aportes
+        lo exige. Campaña activa o pausada; no su creador ni alguien baneado. Repetirla no cambia
+        nada. Bitácora `campana.inscribirse`. Sin el rol de aportador (2026-11-22, lo quita el SuperUsuario), 403.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirmaContenido, aceptaUso]
+              properties:
+                confirmaContenido: { type: string, enum: [si] }
+                aceptaUso: { type: string, enum: [si] }
+      responses:
+        "200": { $ref: "#/components/responses/Message" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -582,7 +1094,7 @@ paths:
       - $ref: "#/components/parameters/Id"
     get:
       tags: [Campañas]
-      summary: Revisores de la campaña (solo el creador)
+      summary: Revisores de la campaña (solo el creador; sin límite por campaña)
       responses:
         "200":
           description: Revisores
@@ -597,7 +1109,11 @@ paths:
                       type: object
                       properties:
                         usuarioId: { type: string }
-                        estado: { type: string }
+                        estado: { type: string, enum: [invitado, aceptado, rechazado] }
+                        nombre: { type: string, description: "Nombre y apellidos (sin correo; 2026-10-22)" }
+                        invitadoEn: { type: string, format: date-time }
+                        aceptadoEn: { type: [string, "null"], format: date-time }
+                        revisados: { type: integer, description: "Aportes que decidió en esta campaña (aceptados o rechazados)" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
@@ -622,6 +1138,22 @@ paths:
         "409":
           description: Ya es revisor de la campaña
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
+    delete:
+      tags: [Campañas]
+      summary: Quitar a un revisor o cancelar su invitación (solo el creador; 2026-10-22)
+      description: |
+        Revisor aceptado: se quita de la campaña (pierde el rol "revisor" si era su última campaña, se
+        recalcula si la campaña tiene revisor y le llega `revisor_quitado`). Invitación pendiente: se cancela
+        y se borra su notificación. Los aportes que ya decidió no cambian (lib/campanas/revisores.ts).
+      parameters:
+        - { name: usuarioId, in: query, required: true, schema: { type: integer } }
+      responses:
+        "200": { description: "Revisor quitado o invitación cancelada" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
 
   /api/campanas/{id}/baneos:
     parameters:
@@ -701,29 +1233,88 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
 
+  /api/campanas/{id}/similares:
+    get:
+      tags: [Campañas]
+      summary: Campañas similares a una en revisión
+      description: |
+        Las campañas parecidas, con un índice de similitud (2026-11-28, `lib/supervision/parecido.ts`): temática
+        (misma o no), título y descripción (palabras clave en común), con pesos 25 %, 40 % y 35 %. Cada una trae
+        `similitud: { indice, porAspecto: { tematica, titulo, descripcion } }` (enteros de 0 a 100) y `etiquetas`.
+        Solo las de índice 20 % o más, hasta 12, de la más parecida a la menos; solo activas, programadas (`aceptada`) y finalizadas.
+        Niveles: 80 % o más muy alta, 60 % alta, 40 % media, 20 % baja.
+        Para decidir si una campaña en revisión se acepta. Solo el rol de supervisor. Fuera de
+        revisión responde una lista vacía.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      responses:
+        "200": { description: "`{ data: { tematica, total, campanas } }`" }
+        "401": { description: Sin sesión }
+        "403": { description: No es supervisor }
+        "404": { description: Campaña no encontrada }
+  /api/campanas/{id}/metricas:
+    get:
+      tags: [Campañas]
+      summary: Métricas generales de una campaña propia
+      description: |
+        "Métricas generales" del panel (2026-10-27): tipos de dato
+        (recibidos, aprobados, rechazados, % aprobados, peso promedio), ubicación (participantes con
+        cuenta en la zona de la campaña y por estado, sin estado, dispositivos sin cuenta), origen de
+        los aportes, revisión (tasa, horas promedio, motivos de rechazo), participación y respuestas de
+        cada checklist entre los aprobados. Solo conteos. Solo quien creó la campaña.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      responses:
+        "200": { description: "Métricas en `data` (forma en lib/campanas/metricas-generales-tipos.ts)" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { description: Campaña no encontrada }
+
   /api/campanas/{id}/recoleccion-diaria:
     parameters:
       - $ref: "#/components/parameters/Id"
     get:
       tags: [Campañas]
-      summary: Aportes aprobados por día y por tipo
-      description: Solo el creador de la campaña.
+      summary: Aportes recibidos en el tiempo y aprobados por tipo
+      description: |
+        Solo el creador de la campaña. Desde el 2026-11-22 la serie cubre el periodo pedido (este mes por defecto) y va
+        por hora (un solo día), día, semana, mes o año según su largo (hasta 45 días, 30 semanas, 3 años; más, por año), en
+        hora de Tepic. `hoy`, `semana`, `mes` y `anio` son de calendario (de lunes, del día 1); los valores de antes (30d, 12m...) pasan a su equivalente.
+        El histórico empieza el día de inicio de la campaña. Antes devolvía `data` con los últimos 14 días.
+      parameters:
+        - { name: periodo, in: query, schema: { type: string, enum: [hoy, semana, mes, anio, historico] } }
+        - { name: desde, in: query, schema: { type: string, format: date }, description: "Fechas específicas (con `hasta`); gana sobre `periodo`" }
+        - { name: hasta, in: query, schema: { type: string, format: date } }
       responses:
         "200":
-          description: Serie diaria y reparto por tipo
+          description: Serie de tiempo y reparto por tipo
           content:
             application/json:
               schema:
                 type: object
                 properties:
-                  data:
-                    type: array
-                    items:
-                      type: object
-                      properties:
-                        fecha: { type: string, format: date }
-                        etiqueta: { type: string }
-                        valor: { type: integer }
+                  serie:
+                    type: object
+                    properties:
+                      unidad: { type: string, enum: [hour, day, week, month, year] }
+                      desde: { type: string, format: date }
+                      hasta: { type: string, format: date }
+                      cubetas:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            inicio: { type: string, description: "AAAA-MM-DD, o AAAA-MM-DDTHH por hora" }
+                            eje: { type: string, description: "Texto bajo la columna: 9:00, 9 nov, nov o 2026" }
+                            anio: { type: string }
+                            detalle: { type: string, description: "Fecha completa o rango de la cubeta" }
+                            valores: { type: array, items: { type: integer } }
+                  periodo:
+                    type: object
+                    properties:
+                      clave: { type: string }
+                      desde: { type: [string, "null"], format: date }
+                      hasta: { type: [string, "null"], format: date }
                   porTipo:
                     type: array
                     items:
@@ -770,6 +1361,9 @@ paths:
                       nombre: { type: string }
                       status: { type: string }
                       permiteAnonimos: { type: boolean, description: "Si /c/{token} acepta aportes sin cuenta" }
+                      meta: { type: integer, description: "Meta de la campaña, de la que sale el tope de aportes sin cuenta" }
+                      porcentajeAnonimos: { type: integer, nullable: true, minimum: 1, maximum: 100, description: "Porcentaje de la meta que acepta como aportes sin cuenta, elegido por el creador (2026-11-24); null = el 10%" }
+                      topeAnonimos: { type: integer, description: "Aportes sin cuenta que da ese porcentaje con la meta actual, hacia abajo" }
                   viewer:
                     type: object
                     properties:
@@ -803,26 +1397,36 @@ paths:
           description: La campaña no está activa
     patch:
       tags: [Campañas]
-      summary: Permitir o cortar los aportes sin cuenta
-      description: Solo el creador. No toca los aportes anónimos ya recibidos. Bitácora `campana.anonimos_cambiar`.
+      summary: Permitir o cortar los aportes sin cuenta y elegir qué porcentaje de la meta acepta
+      description: |
+        Solo el creador. Manda `permiteAnonimos`, `porcentajeAnonimos` o los dos. Apagar los aportes sin cuenta no toca
+        los ya recibidos. `porcentajeAnonimos` (2026-11-24; antes `limiteAnonimos`, un número de aportes): un entero de
+        1 a 100, o null para usar el 10%. El número de aportes es ese porcentaje de la meta, hacia abajo, y sigue a la meta.
+        Elegir menos de los que ya llegaron no borra ninguno.
+        Bitácora `campana.anonimos_cambiar` o `campana.anonimos_limite`.
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [permiteAnonimos]
               properties:
                 permiteAnonimos: { type: boolean }
+                porcentajeAnonimos: { type: integer, nullable: true, minimum: 1, maximum: 100 }
       responses:
         "200":
-          description: Valor guardado
+          description: Valores guardados
           content:
             application/json:
               schema:
                 type: object
                 properties:
-                  data: { type: object, properties: { permiteAnonimos: { type: boolean } } }
+                  data:
+                    type: object
+                    properties:
+                      permiteAnonimos: { type: boolean }
+                      porcentajeAnonimos: { type: integer, nullable: true }
+                      topeAnonimos: { type: integer }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -854,7 +1458,7 @@ paths:
     get:
       tags: [Aportes]
       summary: Aportes de una campaña
-      description: Sin `mine`, solo el creador o un revisor aceptado de la campaña.
+      description: Sin `mine`, solo el creador o un revisor aceptado de la campaña. En la vista de revisor se excluyen los aportes enviados por el propio revisor.
       parameters:
         - { name: campaignId, in: query, required: true, schema: { type: integer } }
         - { name: mine, in: query, schema: { type: boolean }, description: Solo mis aportes }
@@ -878,15 +1482,25 @@ paths:
       description: |
         El archivo se sube a MinIO. Reglas: la campaña debe estar activa, no puedes
         ser su creador ni estar baneado, y no debes haber alcanzado tu cuota (se cuenta con
-        candado: dos envíos simultáneos no la pasan). El archivo debe ser de verdad JPG o PNG
-        (se revisa su firma) y se guarda sin metadatos (EXIF con GPS, etc.).
+        candado: dos envíos simultáneos no la pasan). La cuota vale para cualquier tipo de dato (desde el
+        2026-10-27 ya no hay límite por tipo). El archivo debe ser de un tipo que acepta
+        la campaña (`dataTypes`) y su contenido debe coincidir con la extensión (se revisa la
+        firma): foto .jpg/.jpeg/.png (10 MB), video .mp4/.mov/.webm (50 MB), audio
+        .mp3/.m4a/.wav/.ogg (20 MB), archivo .pdf/.docx/.pptx/.xlsx/.xls/.txt (20 MB). El texto se escribe en el campo `texto`:
+        desde el 2026-11-23 un .txt subido cuenta como archivo (documento), y en una campaña que solo
+        pide texto subir un archivo da 400. Fotos y
+        documentos se guardan sin metadatos (EXIF con GPS, autor...); video y audio, tal cual. Si
+        la campaña acepta texto, `file` es opcional. 413 si el cuerpo pasa de 51 MB. La persona debe
+        estar inscrita a la campaña (aceptó los acuerdos con POST /api/campanas/{id}/inscripcion);
+        si no, 403. La hora de la inscripción se guarda en el aporte. Sin el rol de aportador (2026-11-22, lo
+        quita el SuperUsuario), 403.
       requestBody:
         required: true
         content:
           multipart/form-data:
             schema:
               type: object
-              required: [campaignId, description, file]
+              required: [campaignId, description]
               properties:
                 campaignId: { type: string }
                 description: { type: string, maxLength: 1000 }
@@ -897,7 +1511,7 @@ paths:
                 file:
                   type: string
                   format: binary
-                  description: .jpg, .jpeg o .png, máximo 10 MB
+                  description: Según los tipos de la campaña (ver arriba). Opcional solo si la campaña acepta texto
                 enlace:
                   type: string
                   description: |
@@ -910,6 +1524,7 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "413": { description: El cuerpo de la petición pasa del archivo más grande permitido }
 
   /api/c/{token}/aportes:
     parameters:
@@ -925,20 +1540,32 @@ paths:
         Público, sin sesión: es lo único que una persona sin cuenta puede hacer. Solo con un
         enlace vigente de una campaña activa que permita aportes sin cuenta. Con sesión iniciada
         responde 409 (se aporta con la cuenta). El aporte se guarda sin datos personales (`user_id`
-        NULL, "Anónimo", sin correo ni nombre de archivo, foto sin metadatos) y sin ninguna
+        NULL, "Anónimo", sin correo ni nombre de archivo; fotos y documentos sin metadatos) y sin ninguna
         forma de la IP. Cuota: la cuota por persona de la campaña, contada por dispositivo con la
         cookie `anonimo_id` (se crea en la primera respuesta exitosa); además, un tope de 20 aportes
         anónimos por IP por hora, y 60 segundos de espera entre dos aportes del mismo
-        dispositivo (en cualquier campaña). Solo responde cuántos aportes le quedan y la espera.
+        dispositivo (en cualquier campaña). Los aportes anónimos aceptados y pendientes de revisión
+        están limitados al número que eligió el creador (2026-11-13) o, si no eligió, al 10% de la meta
+        de la campaña, redondeado hacia abajo; solo un rechazo
+        libera el lugar. Este límite no aplica a aportes con cuenta. Si se alcanza responde 400. Solo responde cuántos aportes le
+        quedan y la espera.
       requestBody:
         required: true
         content:
           multipart/form-data:
             schema:
               type: object
-              required: [description, file]
+              required: [description, aceptaUso, confirmaContenido]
               properties:
                 description: { type: string, maxLength: 1000 }
+                aceptaUso:
+                  type: string
+                  enum: [si]
+                  description: Igual que en POST /api/aportes; sin él responde 400
+                confirmaContenido:
+                  type: string
+                  enum: [si]
+                  description: Igual que en POST /api/aportes; sin él responde 400
                 caracteristicas:
                   type: array
                   items: { type: string }
@@ -946,7 +1573,7 @@ paths:
                 file:
                   type: string
                   format: binary
-                  description: .jpg, .jpeg o .png, máximo 10 MB
+                  description: Mismas reglas que en POST /api/aportes (tipos de la campaña; opcional si acepta texto)
       responses:
         "201":
           description: Aporte enviado; queda pendiente de revisión
@@ -969,10 +1596,47 @@ paths:
           description: Hay sesión iniciada, o la campaña ya no recibe aportes
         "410":
           description: El enlace caducó o fue reemplazado
+        "413": { description: El cuerpo de la petición pasa del archivo más grande permitido }
         "429":
           description: |
             Tope de aportes anónimos por IP alcanzado, o el dispositivo envió otro hace menos de
             60 segundos. En ese caso trae `esperaSegundos` y el encabezado `Retry-After`.
+
+  /api/campanas/{id}/aporte-sin-cuenta:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    post:
+      tags: [Aportes]
+      summary: Aporte anónimo (sin cuenta) desde la ficha pública de la campaña
+      description: |
+        2026-11-11. Lo usa /participa/{id}, a donde lleva "Aportar sin cuenta" de /campanas/{id} sin sesión
+        (desde /explorar). Mismo cuerpo, reglas y respuestas que POST /api/c/{token}/aportes (campaña activa
+        que permita aportes sin cuenta, un aporte por dispositivo, tope del 10% de la meta, espera y tope
+        por IP), pero sin el enlace del creador: el aporte va sin `enlace_id` y no cuenta en las visitas ni en
+        los aportes recibidos por el enlace. 404 si la campaña no existe o no es pública; sin 410.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [description, aceptaUso, confirmaContenido]
+              properties:
+                description: { type: string, maxLength: 1000 }
+                texto: { type: string, description: Solo texto; se guarda como .txt y description es su título }
+                aceptaUso: { type: string, enum: [si] }
+                confirmaContenido: { type: string, enum: [si] }
+                caracteristicas: { type: array, items: { type: string } }
+                file: { type: string, format: binary }
+      responses:
+        "201": { description: "Aporte enviado; queda pendiente de revisión (igual que POST /api/c/{token}/aportes)" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { description: "La campaña no permite aportes sin cuenta, el dispositivo está bloqueado o ya envió su aporte (`pideCuenta: true`)" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { description: "Hay sesión iniciada, o la campaña ya no recibe aportes" }
+        "413": { description: El cuerpo de la petición pasa del archivo más grande permitido }
+        "429": { description: "Tope por IP o espera entre aportes; trae `esperaSegundos` y `Retry-After`" }
+
 
   /api/aportes/{id}:
     parameters:
@@ -1018,12 +1682,16 @@ paths:
       tags: [Aportes]
       summary: Revisar aporte (creador o revisor aceptado)
       description: |
-        Revisión en dos instancias. El revisor solo puede dar la primera
-        (`pendiente` → `espera_final`); el creador da la final.
-        `rejectionReason` es obligatorio al rechazar. `inapropiado: true` marca un aporte
+        Una sola instancia: el creador y el revisor aceptado deciden igual
+        (`aceptado` o `rechazado`) y esa decisión es la final: un aporte decidido ya no
+        se puede cambiar, ni por el creador ni por el revisor (409). Si deciden a la vez, gana uno.
+        Un revisor no puede decidir sobre un aporte que él mismo envió (403).
+        La decisión le llega al participante como notificación.
+        `rejectionReason` es obligatorio al rechazar. `inapropiado: true` (creador o revisor) marca un aporte
         anónimo como contenido inapropiado al rechazarlo; con 3 marcados en 30 días, el
         dispositivo queda bloqueado 30 días en toda la plataforma (el mensaje lo
-        avisa). Si el creador acepta, se quita la marca.
+        avisa). Si se acepta, se quita la marca. El tope del 10% de aportes anónimos se revisa al
+        enviarlos (el pendiente ya ocupa su lugar), así que aceptar uno no lo vuelve a comprobar.
       requestBody:
         required: true
         content:
@@ -1032,11 +1700,10 @@ paths:
               type: object
               required: [status]
               properties:
-                status: { $ref: "#/components/schemas/ContributionStatus" }
+                status: { type: string, enum: [aceptado, rechazado] }
                 rejectionReason: { type: string }
                 inapropiado: { type: boolean, description: Solo con status rechazado y aporte anónimo }
             examples:
-              primeraInstancia: { value: { status: espera_final } }
               aceptar: { value: { status: aceptado } }
               rechazar: { value: { status: rechazado, rejectionReason: La foto no corresponde a la campaña } }
       responses:
@@ -1045,10 +1712,11 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "409": { description: Aporte ya decidido }
     delete:
       tags: [Aportes]
-      summary: Eliminar mi aporte (si no está aceptado)
-      description: Borra también su archivo de MinIO y recalcula los contadores de la campaña.
+      summary: Eliminar mi aporte en revisión
+      description: Solo quien aportó puede eliminarlo mientras siga en revisión y la campaña esté activa (400 en otro estado). Borra el archivo de MinIO y recalcula los contadores.
       responses:
         "200": { $ref: "#/components/responses/Message" }
         "400": { $ref: "#/components/responses/BadRequest" }
@@ -1061,29 +1729,89 @@ paths:
       - $ref: "#/components/parameters/Id"
     get:
       tags: [Aportes]
-      summary: Descargar el archivo del aporte
+      summary: Ver el archivo del aporte
+      description: |
+        Quien aportó, el creador o un revisor aceptado. Sin sesión (2026-11-22), solo los aportes de la
+        comunidad: aprobados de campañas activas, pausadas o finalizadas (los que se ven en la landing y en
+        /comunidad); cualquier otro responde 401. Con sesión raíz (cookie o `rootBearer`, 2026-11-26), las
+        fotos (JPEG, PNG) y videos (MP4, MOV, WebM) de cualquier aporte, para las miniaturas de la bandeja
+        /aportes; sus documentos, audio y texto responden 401/403 como antes. Fotos, video, audio, texto y PDF se muestran en el
+        navegador (`Content-Disposition: inline`). Word, PowerPoint y Excel responden con
+        `Content-Disposition: attachment`, pero la app los lee con este endpoint y los muestra en su
+        vista previa: en pantalla todo se visualiza. Acepta `Range` (un solo rango) para que video y
+        audio se puedan adelantar.
+      parameters:
+        - name: Range
+          in: header
+          required: false
+          schema: { type: string, example: "bytes=0-1023" }
       responses:
         "200":
-          description: Contenido del archivo (image/jpeg o image/png) con `X-Content-Type-Options nosniff`
+          description: Contenido del archivo con su tipo real, `X-Content-Type-Options nosniff` y una CSP `sandbox`
           content:
             application/octet-stream:
               schema: { type: string, format: binary }
+        "206":
+          description: La parte pedida con `Range`, con `Content-Range`
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
-        "404": { $ref: "#/components/responses/NotFound" }
+        "404": { description: "No existe el aporte, o es de solo texto (sin archivo)" }
+        "416": { description: "El rango pedido no existe en el archivo" }
         "410":
           description: El creador borró el archivo
     delete:
       tags: [Aportes]
       summary: Borrar el archivo de un aporte anónimo (solo el creador)
-      description: Para contenido ilegal o dañino. Se borra de MinIO y no se puede recuperar; la fila se conserva. Bitácora `aporte.archivo_borrar`.
+      description: Para contenido ilegal o dañino, solo mientras el aporte no tenga decisión. Se borra de MinIO y no se puede recuperar; la fila se conserva. Bitácora `aporte.archivo_borrar`.
       responses:
         "200": { $ref: "#/components/responses/Message" }
         "400": { description: El aporte no es anónimo }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
-        "409": { description: El archivo ya se había borrado }
+        "409": { description: "El archivo ya se había borrado, o el aporte ya está aceptado o rechazado" }
+
+  /api/aportes/{id}/reportar:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    post:
+      tags: [Aportes]
+      summary: Reportar aporte (revisor aceptado o creador)
+      description: |
+        El revisor o el creador (desde el 2026-10-19) reportan a quien envió el aporte. Entra a la bandeja
+        de Reportes de la supervisión y avisa solo a los supervisores (`reporte_nuevo`); el creador de la
+        campaña no recibe aviso (desde el 2026-10-15). Desde el 2026-10-19 **rechaza el aporte** (aunque
+        estuviera aceptado; no en una campaña finalizada) y avisa a quien aportó. No banea. Solo aportes con cuenta (anónimo: 400).
+        Uno por aporte, lo haya hecho quien sea (2026-11-07: une "Reportar a supervisión" y "Reportar a
+        quien aportó", cuyo /reportar-participante se quitó); se puede antes o después de decidirlo. No se
+        puede reportar un aporte propio. Bitácora `aporte.reportar`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: Al menos uno de los dos.
+              properties:
+                motivo:
+                  type: string
+                  description: De la lista; uno que no esté en ella se toma como descripción.
+                  enum:
+                    - Contenido ofensivo o inapropiado
+                    - Contenido ilegal o peligroso
+                    - Información falsa a propósito
+                    - Aportes repetidos o spam
+                    - Acoso o amenazas
+                descripcion: { type: string, maxLength: 500 }
+      responses:
+        "200": { $ref: "#/components/responses/Message" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: Este aporte ya se reportó
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
 
   /api/aportes/{id}/inapropiado:
     parameters:
@@ -1092,7 +1820,8 @@ paths:
       tags: [Aportes]
       summary: Marcar un aporte anónimo como contenido inapropiado (creador o revisor aceptado)
       description: |
-        No cambia el estado del aporte: decide el creador. Con 3 aportes inapropiados del mismo
+        No cambia el estado del aporte. Solo mientras no tenga decisión (409 si ya está aceptado o
+        rechazado); también se marca al rechazar con PATCH. Con 3 aportes inapropiados del mismo
         dispositivo en 30 días, el dispositivo queda bloqueado 30 días. Bitácora
         `aporte.inapropiado` (y `sancion.dispositivo_bloquear` si dispara el bloqueo).
       responses:
@@ -1113,6 +1842,7 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "409": { description: El aporte ya está aceptado o rechazado }
 
   # ---------------------------------------------------------------- Revisiones y notificaciones
   /api/revisiones:
@@ -1150,7 +1880,12 @@ paths:
   /api/notificaciones:
     get:
       tags: [Revisiones y notificaciones]
-      summary: Mis notificaciones
+      summary: Mis notificaciones (paginadas)
+      description: De la más nueva a la más vieja. La campana del TopBar pide `porPagina=8` y vuelve a consultar cada minuto.
+      parameters:
+        - { name: pagina, in: query, schema: { type: integer, minimum: 1, default: 1 } }
+        - { name: porPagina, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+        - { name: filtro, in: query, schema: { type: string, enum: [todas, no-leidas], default: todas } }
       responses:
         "200":
           description: Notificaciones
@@ -1160,7 +1895,309 @@ paths:
                 type: object
                 properties:
                   data: { type: array, items: { $ref: "#/components/schemas/Notification" } }
+                  noLeidas: { type: integer, description: Total sin leer (sin importar el filtro ni la página) }
+                  limpiables: { type: integer, description: Cuántas borraría DELETE /api/notificaciones (leídas o de más de 30 días) }
+                  total: { type: integer, description: Total que cumple el filtro }
+                  pagina: { type: integer }
+                  porPagina: { type: integer }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+    patch:
+      tags: [Revisiones y notificaciones]
+      summary: Marcar todas como leídas
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [leidas]
+              properties:
+                leidas: { type: string, enum: [todas] }
+      responses:
+        "200":
+          description: Marcadas
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message: { type: string }
+                  marcadas: { type: integer, description: Cuántas estaban sin leer }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    delete:
+      tags: [Revisiones y notificaciones]
+      summary: Limpiar las leídas y las viejas
+      description: |
+        "Limpiar leídas y viejas" de /notificaciones. Borra las notificaciones ya leídas y, aunque no se
+        hayan leído, las de más de 30 días (DIAS_PARA_NOTIFICACION_VIEJA en lib/notificaciones/tipos.ts).
+        Una invitación de revisor sin aceptar se conserva. No se puede deshacer.
+      responses:
+        "200":
+          description: Limpiadas
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message: { type: string }
+                  borradas: { type: integer, description: Cuántas se borraron }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/supervision/alcance:
+    get:
+      tags: [Campañas]
+      summary: Temáticas que supervisa la cuenta
+      description: |
+        (2026-11-28) Alcance temático de un supervisor (lib/supervision/alcance-tematico.ts): las temáticas del grupo de
+        su especialidad (tabla especialidad_tematicas, que arma el SuperUsuario) o, si no tiene especialidad o su
+        especialidad no tiene grupo, sus temas de interés; si tampoco tiene, `fuente: ninguna` y no dictamina. Desde
+        ese día GET /api/campanas solo le entrega las campañas en revisión de su alcance (más las de temáticas que no
+        cubre ningún supervisor), y tomar o dictaminar una fuera de él con PATCH /api/campanas/{id} da 403.
+      responses:
+        "200":
+          description: Alcance
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      fuente: { type: string, enum: [especialidad, intereses, ninguna] }
+                      especialidad: { type: [string, "null"] }
+                      tematicas: { type: array, items: { type: string } }
+        "401": { description: Sin sesión }
+        "403": { description: No es supervisor }
+  /api/tematicas:
+    get:
+      tags: [Usuarios]
+      summary: Catálogo de temáticas
+      description: |
+        Las temáticas que se ofrecen como intereses y como temática de campaña: las 23 base en su
+        orden y después las que salieron de los textos de los usuarios (hasta el 2026-10-20) ya
+        aprobadas, en orden alfabético. Sin las que ocultó el SuperUsuario. `propias` (2026-10-29): las
+        que propuso quien pregunta y siguen sin revisar.
+      responses:
+        "200":
+          description: Catálogo
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { type: string } }
+                  propias: { type: array, items: { type: string } }
+              example: { data: [Medio ambiente, Salud, Educación, Ajedrez, Fotografía], propias: [Cetrería] }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500":
+          description: No se pudo leer el catálogo
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
+  /api/etiquetas:
+    get:
+      tags: [Usuarios]
+      summary: Catálogo de etiquetas (subtemáticas)
+      description: |
+        Etiquetas que se ofrecen (aprobadas y visibles), agrupadas por el nombre de su temática
+        (2026-10-27). Las usa el formulario de campaña (las de su temática) y el perfil (las de sus intereses).
+      responses:
+        "200":
+          description: Catálogo por temática
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    additionalProperties:
+                      type: array
+                      items:
+                        type: object
+                        properties:
+                          id: { type: integer }
+                          nombre: { type: string }
+                          pendiente: { type: boolean, description: "Propuesta de quien pregunta, sin revisar (2026-10-28)" }
+                  tematicas:
+                    type: array
+                    items: { type: string }
+                    description: >-
+                      Temáticas a las que se les puede proponer una etiqueta desde el perfil: las aprobadas y visibles
+                      y, desde el 2026-10-29, las pendientes que propuso quien pregunta o tiene en sus intereses.
+              example: { data: { "Protección animal": [{ id: 1, nombre: Gatos }, { id: 2, nombre: Perros }] }, tematicas: ["Protección animal"] }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500":
+          description: No se pudo leer el catálogo
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
+  /api/organizaciones:
+    get:
+      tags: [Usuarios]
+      summary: Catálogo de organizaciones
+      description: |
+        Las organizaciones que sugieren /bienvenida, /cuenta y el formulario de campaña (2026-10-26): las
+        que ya usaban las campañas y las que escribieron los usuarios al guardar su perfil, en orden
+        alfabético. Una nueva que se manda en `PATCH /api/usuarios/{id}` (`organizacion`) se valida
+        (empieza con letra o número; letras, números, espacios y . , & ' " - / ( ) # °; de 2 a 160
+        caracteres; sin palabras inapropiadas; si no, 400) y entra a este catálogo.
+      responses:
+        "200":
+          description: Catálogo
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { type: string } }
+              example: { data: [Colectivo Ambiental de Tepic, Cruz Roja Mexicana] }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500":
+          description: No se pudo leer el catálogo
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
+  /api/especialidades:
+    get:
+      tags: [Usuarios]
+      summary: Catálogo de especialidades
+      description: |
+        Las especialidades que sugieren /bienvenida y /cuenta (2026-10-26): las de la lista base y las
+        que escribieron los usuarios al guardar su perfil, juntas en orden alfabético. Una especialidad
+        nueva que se manda en `PATCH /api/usuarios/{id}` (`specialty`) se valida (letras, espacios y
+        . , - / ( ); de 3 a 150 caracteres; sin palabras inapropiadas; si no, 400) y entra a este catálogo.
+      responses:
+        "200":
+          description: Catálogo
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { type: string } }
+              example: { data: [Administración, Agronomía, Biología, Ingeniería agrícola] }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500":
+          description: No se pudo leer el catálogo
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
+  /api/eventos:
+    get:
+      tags: [Revisiones y notificaciones]
+      summary: Actualización en vivo (long polling)
+      description: |
+        Acepta sesión de usuario o raíz. Sin parámetros, responde al momento con el id de la última
+        notificación y la versión de contenido. Con `desde` y `version`, responde en cuanto haya
+        notificaciones con id mayor que `desde` o la versión sea otra (cualquier escritura en las tablas
+        con trigger `dfg_avisar_cambio`); si no pasa nada, a los 25 s sin novedades. La llama
+        components/layout/ActualizacionEnVivo en bucle: con notificaciones actualiza la campana (y
+        refresca con un cambio de rol o sanción); con otra versión, las pantallas vuelven a leer.
+      parameters:
+        - { name: desde, in: query, schema: { type: integer, minimum: 0 } }
+        - { name: version, in: query, schema: { type: integer, minimum: 0 } }
+      responses:
+        "200":
+          description: Novedades (o ninguna, al vencer la espera)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tipos: { type: array, items: { type: string }, description: TipoDeNotificacion de cada una nueva (vacío con sesión raíz) }
+                  ultimoId: { type: integer }
+                  version: { type: integer, description: "Versión de contenido; si cambió, hay que volver a leer" }
+        "204": { description: El cliente cerró la petición antes de que hubiera novedades }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/push:
+    get:
+      tags: [Revisiones y notificaciones]
+      summary: Llave pública VAPID para suscribirse a las notificaciones push
+      responses:
+        "200":
+          description: Llave (null si push no está configurado en el servidor)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  publicKey: { type: [string, "null"] }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [Revisiones y notificaciones]
+      summary: Activar los avisos push en este navegador o teléfono
+      description: |
+        Guarda la suscripción del navegador (PushSubscription.toJSON()) a nombre de la sesión; si ya existía
+        con otra persona, pasa a esta. Solo se aceptan endpoints https de servicios de push conocidos
+        (Google, Apple, Mozilla, Microsoft). Hasta 10 por persona. Cada notificación se manda también como push.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [subscription]
+              properties:
+                subscription:
+                  type: object
+                  properties:
+                    endpoint: { type: string, format: uri }
+                    keys:
+                      type: object
+                      properties:
+                        p256dh: { type: string }
+                        auth: { type: string }
+      responses:
+        "201": { $ref: "#/components/responses/Message" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    delete:
+      tags: [Revisiones y notificaciones]
+      summary: Desactivar los avisos push en este navegador
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                endpoint: { type: string }
+      responses:
+        "200": { $ref: "#/components/responses/Message" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/notificaciones/{id}:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    patch:
+      tags: [Revisiones y notificaciones]
+      summary: Marcar una notificación como leída o no leída
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [leida]
+              properties:
+                leida: { type: boolean }
+      responses:
+        "200": { $ref: "#/components/responses/Message" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      tags: [Revisiones y notificaciones]
+      summary: Borrar una notificación
+      responses:
+        "200": { $ref: "#/components/responses/Message" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: Es una invitación de revisor sin aceptar
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
 
   /api/notificaciones/{id}/aceptar:
     parameters:
@@ -1176,6 +2213,323 @@ paths:
           description: La invitación ya no está disponible
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
 
+  /api/notificaciones/{id}/rechazar:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    post:
+      tags: [Revisiones y notificaciones]
+      summary: Rechazar una invitación para ser revisor
+      description: |
+        (2026-11-11) Deja la invitación como rechazada, borra su notificación y avisa al creador
+        (`revisor_rechazo`). El creador puede volver a invitar a la persona.
+      responses:
+        "200": { $ref: "#/components/responses/Message" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: La invitación ya no está disponible (ya aceptada, rechazada o cancelada)
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
+  # ---------------------------------------------------------------- Progreso
+  /api/avatar:
+    get:
+      tags: [Progreso]
+      summary: Avatar de la cuenta propia
+      description: |
+        (2026-11-29, Andrey; `lib/gamificacion/avatar.ts`) Solo la persona ve su avatar. Devuelve la etapa visual
+        (1 a 6, por el mayor rango alcanzado), la apariencia («Cómo te ves» y lo que lleva puesto en cada ranura),
+        las opciones (cuerpos, tonos de piel, peinados por cuerpo, ranuras y poses de la mano), los objetos que tiene
+        y la URL del retrato (sin basePath; `null` si aún no hay imágenes).
+      responses:
+        "200":
+          description: Estado del avatar
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/EstadoDelAvatar" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500":
+          description: No se pudo leer el avatar
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    put:
+      tags: [Progreso]
+      summary: Cambiar la apariencia o equipar un objeto
+      description: |
+        Todos los campos son opcionales. `equipar` pone o quita (`objeto: null`) un objeto en una ranura; solo
+        objetos que la persona tiene y de esa ranura. El peinado se valida contra el cuerpo. Guarda en
+        `usuario_avatar` y responde lo mismo que `GET`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                cuerpo: { type: string, enum: [hombre, mujer] }
+                piel: { type: integer, minimum: 1, maximum: 3 }
+                peinado: { type: string }
+                equipar:
+                  type: object
+                  required: [ranura, objeto]
+                  properties:
+                    ranura: { type: string, enum: [cabeza, cuello, espalda, mano, compania] }
+                    objeto: { type: string, nullable: true, description: Clave del objeto, o null para quitarlo }
+                    pose: { type: string, enum: [colgado, mano] }
+            example: { equipar: { ranura: cabeza, objeto: null } }
+      responses:
+        "200":
+          description: Avatar guardado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: "#/components/schemas/EstadoDelAvatar" }
+        "400":
+          description: Cuerpo inválido, o un valor u objeto que no se puede usar
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500":
+          description: No se pudo guardar el avatar
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
+  /api/avatar/manifiesto:
+    get:
+      tags: [Progreso]
+      summary: Capas del avatar que la cuenta propia puede ver
+      description: |
+        (2026-11-29) Para que la pantalla Avatar sepa qué hojas pedir a `/api/avatar/capas/`. Quita las capas de
+        etapas que la persona aún no alcanza y las de objetos que no tiene (RNF-GAM-14). Lleva `etapa`, `huella`
+        (cambia con cada render de las imágenes) y `retrato`, más las capas visibles.
+      responses:
+        "200":
+          description: Manifiesto visible
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: object, additionalProperties: true }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: El avatar aún no tiene imágenes
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "500":
+          description: No se pudo leer el avatar
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
+  /api/avatar/capas/{ruta}:
+    get:
+      tags: [Progreso]
+      summary: Una hoja de capas del avatar
+      description: |
+        (2026-11-29) Imagen WebP de `recursos/avatar/` (p. ej. `frente/etapa_hombre_e1.webp`; la ruta puede tener
+        varios segmentos). Solo archivos listados en el manifiesto, de una etapa ya alcanzada y, si es de un objeto,
+        de uno que la persona tiene; si no, 404, igual que si no existiera. `?v=<huella>` permite guardarla mucho tiempo.
+      parameters:
+        - { name: ruta, in: path, required: true, schema: { type: string } }
+        - { name: v, in: query, required: false, schema: { type: string } }
+      responses:
+        "200":
+          description: La imagen
+          content: { image/webp: { schema: { type: string, format: binary } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: No existe o la persona no puede verla todavía
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
+  /api/avatar/iconos/{clave}:
+    get:
+      tags: [Progreso]
+      summary: Icono de un objeto del avatar
+      description: |
+        (2026-11-29) Icono de un objeto que la persona ya tiene, recortado de su propia capa
+        (`lib/gamificacion/avatar-iconos.ts`), para las casillas de la pantalla Avatar. De uno que aún no gana
+        responde 404, igual que si no existiera (RNF-GAM-14).
+      parameters:
+        - { name: clave, in: path, required: true, schema: { type: string } }
+        - { name: v, in: query, required: false, schema: { type: string } }
+      responses:
+        "200":
+          description: El icono
+          content: { image/webp: { schema: { type: string, format: binary } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: No existe o la persona no lo tiene
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
+  /api/avatar/retrato:
+    get:
+      tags: [Progreso]
+      summary: Retrato del avatar para Inicio
+      description: |
+        (2026-11-29) Cabeza y hombros del avatar de la cuenta propia, de frente, armado con sus capas (WebP de
+        128 px, `sharp`). La URL que da `GET /api/avatar` lleva `?v=<versión>`, que cambia con el render, la etapa
+        y la apariencia: por eso se guarda un año (`immutable`).
+      parameters:
+        - { name: v, in: query, required: false, schema: { type: string } }
+      responses:
+        "200":
+          description: El retrato
+          content: { image/webp: { schema: { type: string, format: binary } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: El avatar aún no tiene imágenes
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "500":
+          description: No se pudo armar el retrato
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
+  /api/avatar/participantes/{id}:
+    get:
+      tags: [Progreso]
+      summary: Avatar de quien sale en la clasificación
+      description: |
+        (2026-12-01) Figura de frente (WebP) de otra cuenta para su perfil de participante (`/participantes/[id]`):
+        solo sus etapas alcanzadas y los objetos que tiene equipados, con su compañía. Responde solo si la persona
+        sale en la clasificación (`apareceEnLaClasificacion`); si no, 404 como si no existiera. Sin caché
+        (`private, no-store`).
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        "200":
+          description: La figura
+          content: { image/webp: { schema: { type: string, format: binary } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Participante no encontrado, o el avatar aún no tiene imágenes
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "500":
+          description: No se pudo mostrar el avatar
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
+  /api/progreso/enfoque:
+    get:
+      tags: [Progreso]
+      summary: Enfoque de la persona con sesión
+      description: |
+        (2026-11-26, Andrey; RF-GAM-115, 116; `lib/gamificacion/enfoque.ts`) El enfoque actual (DataTracker,
+        DataCollector o DataExplorer; `null` mientras no elige), cuándo lo eligió, desde cuándo puede volver a
+        cambiarlo (`null` si ya puede o si aún no elige) y las opciones activas en el orden del catálogo
+        (`lib/datos/enfoques.json`). Lo usan el paso 5 de `/bienvenida`, la ventana para cuentas sin enfoque y
+        "Tu enfoque" de `/cuenta`. Responde el objeto sin envolver en `data`.
+
+        **Retirada el 2026-11-28** (`ENFOQUE_ACTIVO = false` en `lib/gamificacion/enfoque-activo.ts`): hoy `GET`
+        y `PUT` responden 404 `{ error: "No encontrado" }` para todos. El código se conserva por si se retoma.
+      responses:
+        "200":
+          description: Estado del enfoque
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EstadoDelEnfoque" }
+              example:
+                actual: { clave: tracker, nombre: DataTracker, subtitulo: "Registras lo que pasa a tu alrededor.", descripcion: "Para quien aporta fotos, videos y audios de lo que ve y escucha." }
+                elegidoEn: "2026-11-26T20:15:00.000Z"
+                puedeCambiarDesde: "2026-12-03T20:15:00.000Z"
+                esperaParaCambiarDias: 7
+                opciones:
+                  - { clave: tracker, nombre: DataTracker, subtitulo: "Registras lo que pasa a tu alrededor.", descripcion: "Para quien aporta fotos, videos y audios de lo que ve y escucha." }
+                  - { clave: collector, nombre: DataCollector, subtitulo: "Reúnes y describes datos con cuidado.", descripcion: "Para quien aporta textos y documentos bien descritos." }
+                  - { clave: explorer, nombre: DataExplorer, subtitulo: "Buscas causas nuevas a las que aportar.", descripcion: "Para quien llega primero a campañas y temáticas nuevas." }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: No se encontró la cuenta
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "500":
+          description: No se pudo cargar el enfoque
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    put:
+      tags: [Progreso]
+      summary: Elegir o cambiar el enfoque
+      description: |
+        El cuerpo lleva solo `enfoque` (la clave, hasta 30 caracteres). La primera elección siempre se acepta;
+        después, una vez cada 7 días (`esperaParaCambiarDias`), contados desde la última elección con la hora de
+        la base. Elegir el mismo que ya tiene no cuenta como cambio (`cambio: false`) ni reinicia la espera.
+        Cada elección queda en `enfoque_cambios`; si el enfoque es nuevo para la persona, aparecen sus logros de
+        enfoque y se avisa con `medalla_nivel`. Responde `cambio` más el estado completo, sin envolver en `data`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enfoque]
+              additionalProperties: false
+              properties:
+                enfoque: { type: string, maxLength: 30, enum: [tracker, collector, explorer] }
+            example: { enfoque: collector }
+      responses:
+        "200":
+          description: Enfoque guardado
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: "#/components/schemas/EstadoDelEnfoque" }
+                  - type: object
+                    properties:
+                      cambio: { type: boolean, description: false si ya tenía ese enfoque }
+        "400":
+          description: Cuerpo inválido (`Manda solo { enfoque }`) o enfoque que no existe o ya no se puede elegir
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: No se encontró la cuenta
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "409":
+          description: Todavía no pasan los días de espera
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error: { type: string }
+                  puedeCambiarDesde: { type: string, format: date-time }
+              example: { error: "Todavía no puedes cambiar tu enfoque", puedeCambiarDesde: "2026-12-03T20:15:00.000Z" }
+        "500":
+          description: No se pudo guardar el enfoque
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
+  /api/progreso/lideres:
+    patch:
+      tags: [Progreso]
+      summary: Aparecer u ocultarse en la clasificación
+      description: |
+        (2026-11-26, Andrey; RF-GAM-95) El interruptor "Aparecer en la clasificación" de Preferencias en
+        `/cuenta`. Guarda `usuario_preferencias.oculto_en_lideres` (lo contrario de `apareceEnLideres`; crea la
+        fila si faltara). Oculta, la persona no sale en ninguna tabla de líderes ni en la landing y su foto deja
+        de ser pública. Se guarda al momento y no depende del interruptor general de notificaciones.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [apareceEnLideres]
+              additionalProperties: false
+              properties:
+                apareceEnLideres: { type: boolean }
+            example: { apareceEnLideres: false }
+      responses:
+        "200":
+          description: Guardado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  apareceEnLideres: { type: boolean }
+              example: { apareceEnLideres: false }
+        "400":
+          description: "Cuerpo inválido: `Manda solo { apareceEnLideres: true | false }`"
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500":
+          description: No se pudo guardar
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+
   # ---------------------------------------------------------------- Datos abiertos
   /api/datos/{id}/descarga:
     parameters:
@@ -1183,6 +2537,12 @@ paths:
     get:
       tags: [Datos abiertos]
       summary: Descargar un conjunto de datos abiertos (ZIP)
+      description: |
+        Solo campañas finalizadas. El ZIP trae los archivos de los aportes aceptados
+        (`aporte-001.jpg`...) y la tabla `aportes.csv` (UTF-8 con BOM) con una fila por aporte aceptado,
+        también los de solo texto: `aporte`, `archivo`, `usuario` ("Participante N", "Anónimo" o
+        "Cuenta eliminada"; nunca nombre ni correo), `campaña`, `ubicación`, `descripción` y
+        `tipo de aporte`. Suma 1 a las descargas de la campaña.
       security: []
       responses:
         "200":
@@ -1202,8 +2562,8 @@ components:
     pendingVerificationCookie:
       type: apiKey
       in: cookie
-      name: pending_verification_id
-      description: La dejan el registro o un login sin verificar.
+      name: verificacion_pendiente
+      description: Ficha al azar (en la BD solo su sha256) que dejan el registro o un login sin verificar; dura 24 h. Hasta el 2026-11-20 era pending_verification_id con el id del usuario.
     rootBearer:
       type: http
       scheme: bearer
@@ -1225,6 +2585,17 @@ components:
             type: object
             properties:
               message: { type: string }
+    LimitePorIp:
+      description: "Tope por IP de las rutas de cuenta, o en el login también bloqueo por correo (2026-11-20, lib/limite-por-ip.ts): demasiados intentos"
+      headers:
+        Retry-After: { schema: { type: integer } }
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error: { type: string }
+              esperaSegundos: { type: integer }
     BadRequest:
       description: Datos inválidos
       content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
@@ -1268,6 +2639,42 @@ components:
                   isSaved: { type: boolean }
 
   schemas:
+    OpcionDeEnfoque:
+      type: object
+      description: Un enfoque del catálogo (`lib/gamificacion/enfoque-tipos.ts`).
+      properties:
+        clave: { type: string, example: tracker }
+        nombre: { type: string, example: DataTracker }
+        subtitulo: { type: string }
+        descripcion: { type: string }
+    EstadoDelAvatar:
+      type: object
+      description: Avatar de gamificación de la cuenta propia (2026-11-29, `lib/gamificacion/avatar.ts`).
+      properties:
+        etapa: { type: integer, minimum: 1, maximum: 6 }
+        apariencia: { type: object, additionalProperties: true, description: "Cuerpo, piel, peinado y lo equipado en cada ranura" }
+        opciones:
+          type: object
+          properties:
+            cuerpos: { type: array, items: { type: string } }
+            pieles: { type: array, items: { type: integer } }
+            peinados: { type: object, additionalProperties: true, description: Peinados por cuerpo }
+            ranuras: { type: array, items: { type: string } }
+            poses: { type: array, items: { type: string } }
+        objetos: { type: array, items: { type: object, additionalProperties: true }, description: Objetos que tiene }
+        retrato: { type: string, nullable: true, example: "/api/avatar/retrato?v=abc123" }
+    EstadoDelEnfoque:
+      type: object
+      properties:
+        actual:
+          description: null mientras la persona no ha elegido
+          oneOf:
+            - { $ref: "#/components/schemas/OpcionDeEnfoque" }
+            - { type: "null" }
+        elegidoEn: { type: [string, "null"], format: date-time }
+        puedeCambiarDesde: { type: [string, "null"], format: date-time, description: null si ya puede cambiarlo o si aún no elige }
+        esperaParaCambiarDias: { type: integer, example: 7 }
+        opciones: { type: array, items: { $ref: "#/components/schemas/OpcionDeEnfoque" } }
     Error:
       type: object
       properties:
@@ -1302,7 +2709,9 @@ components:
         state: { type: string }
         city: { type: string }
         specialty: { type: string }
+        organizacion: { type: [string, "null"], description: "Organización a la que pertenece (2026-10-26)" }
         intereses: { type: array, items: { type: string } }
+        intereses_texto: { type: [string, "null"], description: "Lo que escribió sobre sus gustos" }
         role: { type: string, enum: [usuario, supervisor, revisor, admin] }
         xpTotal: { type: integer }
         level: { type: integer }
@@ -1319,7 +2728,8 @@ components:
         state: { type: string }
         city: { type: string }
         specialty: { type: string }
-        intereses: { type: array, items: { type: string } }
+        organizacion: { type: string, description: "Opcional; una nueva se guarda en el perfil pero no entra al catálogo hasta que la cuenta guarde su perfil" }
+        intereses: { type: array, items: { type: string }, description: "Solo temáticas que ya existen en el catálogo; las demás se ignoran" }
       example:
         nombre: Ana
         apellidos: Pérez López
@@ -1328,15 +2738,32 @@ components:
         state: Nayarit
         city: Tepic
         specialty: ""
-        intereses: [medio ambiente]
+        intereses: [Medio ambiente]
 
     CampaignInput:
       type: object
-      required: [name, description, tematica, dataTypes, goalContributions, quotaPerUser, startDate, endDate, locationState, locationCity]
+      required: [name, description, tematica, dataTypes, goalContributions, quotaPerUser, startDate, endDate, locationState]
       properties:
         name: { type: string }
         description: { type: string }
-        tematica: { type: string }
+        tematica: { type: string, description: "Del catálogo (GET /api/tematicas); desde el 2026-10-29 una que no existe da 400 salvo con `tematicaNueva`" }
+        tematicaNueva:
+          type: boolean
+          description: >-
+            true si `tematica` es una propuesta del creador (2026-10-29): si no existe, se da de alta pendiente
+            hasta que el SuperUsuario la revisa (máximo 3 pendientes por persona). Si ya existe, no hace nada; si se parece a una existente (2026-11-11), se guarda con esa.
+        proposito:
+          type: string
+          enum: [investigacion_cientifica, desarrollo_ia, monitoreo, prevencion, diagnostico, educacion, planeacion, toma_de_decisiones, concientizacion, desarrollo_tecnologico, politicas_publicas, otro]
+          description: "¿Para qué se utilizarán los datos? (2026-10-27). Obligatorio salvo en borrador; solo se cambia antes de la revisión."
+        propositoOtro: { type: string, maxLength: 80, description: "Frase del propósito otro." }
+        etiquetas:
+          type: array
+          maxItems: 5
+          items: { type: string }
+          description: >-
+            Subtemáticas de `tematica` (2026-10-27), opcionales. Una que no está en el catálogo queda
+            pendiente hasta que la aprueba el SuperUsuario. Sin este campo no se tocan (salvo que cambie la temática).
         status: { $ref: "#/components/schemas/CampaignStatus" }
         dataTypes: { type: array, minItems: 1, items: { $ref: "#/components/schemas/DataType" } }
         checklistSecciones:
@@ -1348,14 +2775,32 @@ components:
             Por compatibilidad, un `checklistOpciones` (lista plana) se guarda como un checklist titulado "Checklist".
           items: { $ref: "#/components/schemas/ChecklistSeccion" }
         goalContributions: { type: integer, minimum: 1 }
-        quotaPerUser: { type: integer, minimum: 1 }
+        quotaPerUser: { type: integer, minimum: 1, description: "Máximo de aportes por persona, de cualquier tipo de dato (2026-10-27: ya no se reparte por tipo; `cuotaPorTipo` se ignora)" }
+        formatosDeDocumento:
+          type: array
+          description: "Formatos de Archivo (documento) que acepta (2026-10-28). Vacío = todos. Solo cuenta si dataTypes incluye documento."
+          items: { type: string, enum: [pdf, word, powerpoint, excel, txt] }
+        metaPorTipo:
+          type: boolean
+          description: "Cómo se mide la meta (2026-10-28). true: un límite por cada tipo (obligatorio fuera de borrador) y la meta es su suma (se ignora goalContributions). false: meta general (goalContributions), sin límites por tipo. Sin el campo: límites opcionales."
+        limitePorTipo:
+          type: object
+          description: "Límite TOTAL de aportes por tipo de dato (2026-10-28, opcional). Solo los tipos que pide; vacío o 0 = sin límite. Cuentan los no rechazados."
+          additionalProperties: { type: integer, minimum: 1 }
+          example: { foto: 100, video: 20 }
         startDate: { type: string, format: date }
-        startTime: { type: string, example: "08:00" }
+        startTime: { type: string, example: "08:00", description: "Compatibilidad con clientes anteriores. POST /api/campanas ignora este campo y usa la hora de Tepic al crear; los formularios ya no solicitan horas." }
         endDate: { type: string, format: date }
-        endTime: { type: string, example: "20:00" }
+        endTime: { type: string, example: "20:00", description: "Compatibilidad con clientes anteriores. POST /api/campanas ignora este campo y usa la hora de Tepic al crear; los formularios ya no solicitan horas." }
         locationState: { type: string }
-        locationCity: { type: string }
-        locationColonia: { type: string }
+        locationCity: { type: string, description: "Municipio. Opcional: vacío, la campaña abarca todo el estado" }
+        locationColonia: { type: string, description: "Solo con municipio; sin él se guarda vacía" }
+        todoElPais:
+          type: boolean
+          description: |
+            Para todo el país (2026-10-21): se guardan vacíos estado, municipio y colonia aunque lleguen, y fuera
+            de borrador ya no se exige el estado. Sale en el filtro por estado de /explorar y /datos, y el aviso de
+            campaña nueva llega a quien tenga la temática, viva donde viva.
         organizer: { type: string }
       example:
         name: Baches en Tepic
@@ -1371,9 +2816,7 @@ components:
         goalContributions: 100
         quotaPerUser: 5
         startDate: "2026-10-01"
-        startTime: "08:00"
         endDate: "2026-10-31"
-        endTime: "20:00"
         locationState: Nayarit
         locationCity: Tepic
         locationColonia: ""
@@ -1389,8 +2832,17 @@ components:
         description: { type: string }
         tag: { type: string }
         tematica: { type: string }
+        etiquetas:
+          type: array
+          description: Subtemáticas (2026-10-27). `pendiente` solo le llega al creador y a la supervisión.
+          items:
+            type: object
+            properties:
+              nombre: { type: string }
+              pendiente: { type: boolean }
         status: { $ref: "#/components/schemas/CampaignStatus" }
         dataTypes: { type: array, items: { $ref: "#/components/schemas/DataType" } }
+        permiteAnonimos: { type: boolean, description: "Si /c/{token} permite aportes sin cuenta" }
         collectionMode: { $ref: "#/components/schemas/CollectionMode", description: "Obsoleto: se deriva de checklistSecciones" }
         checklistOpciones: { type: array, items: { type: string }, description: "Obsoleto: usa checklistSecciones" }
         checklistSecciones: { type: array, items: { $ref: "#/components/schemas/ChecklistSeccion" } }
@@ -1408,6 +2860,15 @@ components:
         locationCity: { type: string }
         locationState: { type: string }
         locationColonia: { type: string }
+        todoElPais: { type: boolean, description: "Para todo el país; estado, municipio y colonia vacíos" }
+        rechazo:
+          type: [object, "null"]
+          description: "Solo en ?mine=true y mientras siga rechazada (2026-10-22, lib/campanas/rechazo.ts): por qué la rechazó la supervisión."
+          properties:
+            motivo: { type: string }
+            fecha: { type: string, format: date-time }
+            porSuperUsuario: { type: boolean }
+            sancion: { type: [string, "null"], description: "\"un aviso\", \"una suspensión de 7 días\"...; null sin sanción" }
         organizer: { type: string }
         xpPerContribution: { type: integer }
         isSpecial: { type: boolean }
@@ -1416,6 +2877,7 @@ components:
         isSaved: { type: boolean, description: Solo con sesión }
         isBanned: { type: boolean, description: "Solo con sesión: el creador te baneó de esta campaña" }
         myContributionsCount: { type: integer, description: Solo con `misAportes=true` }
+        canDelete: { type: boolean, description: "Solo con `mine=true`: indica que la campaña aún no recibió aportes." }
 
     Contribution:
       type: object
@@ -1431,6 +2893,7 @@ components:
         fileSizeBytes: { type: integer }
         caracteristicas: { type: array, items: { type: string } }
         status: { $ref: "#/components/schemas/ContributionStatus" }
+        canReview: { type: boolean, description: Si la sesión actual puede revisar este aporte }
         submittedAt: { type: string, format: date-time }
         rejectionReason: { type: string }
         firstPassBy: { type: string }
@@ -1443,10 +2906,15 @@ components:
       type: object
       properties:
         id: { type: string }
-        type: { type: string }
+        type:
+          type: string
+          description: Evento que la generó (TipoDeNotificacion en lib/notificaciones/tipos.ts)
+          enum: [aporte_aceptado, aporte_rechazado, campana_baneo, campana_desbaneo, campana_aceptada, campana_rechazada, campana_reportada, campana_iniciada, campana_nueva, campana_especial, recordatorio_semanal, resumen_mensual, campana_finalizada, revisor_acepto, revisor_rechazo, aporte_reportado, invitacion_revisor, rol_asignado, rol_revocado, sancion_aplicada, sancion_restaurada]
         title: { type: string }
         message: { type: string }
         campaignId: { type: [string, "null"] }
         campaignName: { type: [string, "null"] }
-        metadata: { type: object }
+        href: { type: [string, "null"], description: "Ruta de la app (sin basePath) a la que lleva al abrirla" }
+        invitationPending: { type: boolean, description: "Solo en invitacion_revisor: sigue sin aceptar" }
         readAt: { type: [string, "null"], format: date-time }
+        createdAt: { type: string, format: date-time }

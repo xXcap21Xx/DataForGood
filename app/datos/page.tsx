@@ -1,14 +1,18 @@
 // Pantalla /datos (pública): catálogo de datos abiertos (campañas finalizadas).
 // Datos: lib/open-data.ts (búsqueda, temática, estado y orden en searchParams, resueltos en SQL).
+// Diseño del 2026-11-06: el de la landing (encabezado centrado, buscador sobre la franja, tarjetas con portada).
 
 import Link from "next/link";
+import { BASE_PATH } from "@/lib/base-path";
 import { entradaDeTarjeta, retraso } from "@/lib/animaciones";
 import type { Metadata } from "next";
 import PublicHeader from "@/components/layout/PublicHeader";
 import PublicFooter from "@/components/layout/PublicFooter";
-import ButtonLink from "@/components/ui/ButtonLink";
-import Card from "@/components/ui/Card";
-import Tag from "@/components/ui/Tag";
+import EncabezadoPublico from "@/components/layout/EncabezadoPublico";
+import FranjaDeCampo from "@/components/landing/FranjaDeCampo";
+import TarjetaDeConjunto from "@/components/landing/TarjetaDeConjunto";
+import { ETIQUETA_DE_FILTRO, FILA_DE_FILTROS, claseDeContador, claseDeFiltro, claseDeOrden } from "@/components/landing/estilos";
+import ActualizacionEnVivo from "@/components/layout/ActualizacionEnVivo";
 import { Input } from "@/components/ui/Input";
 import {
   DATA_TYPE_LABELS,
@@ -16,8 +20,11 @@ import {
   contarConjuntosPublicados,
   obtenerEstadosDelCatalogo,
   obtenerTematicasDelCatalogo,
+  obtenerTiposDelCatalogo,
   type OpenDataOrder,
 } from "@/lib/open-data";
+import { alternarTipo, mensajeSinTiposDeDato, tiposDesde } from "@/lib/campanas/sistema-opciones";
+import type { DataType } from "@/types";
 
 export const metadata: Metadata = {
   title: "Datos abiertos",
@@ -25,8 +32,8 @@ export const metadata: Metadata = {
     "Conjuntos de datos abiertos generados por campañas ciudadanas: solo aportes aprobados de campañas ya cerradas.",
 };
 
-// Página pública: se regenera cada cinco minutos, igual que la portada.
-export const revalidate = 300;
+// En vivo (2026-10-31): se arma en cada visita, sin la caché de cinco minutos de antes.
+export const dynamic = "force-dynamic";
 
 const nf = new Intl.NumberFormat("es-MX");
 
@@ -34,7 +41,6 @@ const ORDENES: { valor: OpenDataOrder; etiqueta: string }[] = [
   { valor: "recientes", etiqueta: "Recién cerrados" },
   { valor: "cobertura", etiqueta: "Mayor cobertura" },
   { valor: "descargas", etiqueta: "Más descargados" },
-  { valor: "calidad", etiqueta: "Mejor calidad" },
 ];
 const ORDENES_VALIDOS = new Set(ORDENES.map((o) => o.valor));
 
@@ -49,22 +55,32 @@ export default async function CatalogoDeDatosPage({
   const q = sp.q?.trim() || undefined;
   const tematica = sp.tematica || undefined;
   const locationState = sp.estado || undefined;
+  // Tipo de dato (2026-11-06, como /explorar): uno o varios (?tipo=foto,video); salen los que los pidieron todos.
+  const tiposElegidos = tiposDesde(sp.tipo);
+  const tipo = tiposElegidos.join(",") || undefined;
   const orden: OpenDataOrder = ORDENES_VALIDOS.has(sp.orden as OpenDataOrder) ? (sp.orden as OpenDataOrder) : "recientes";
 
-  const [{ conjuntos }, total, tematicas, estados] = await Promise.all([
-    buscarConjuntosAbiertos({ q, tematica, locationState, orden }),
+  const [{ conjuntos }, total, tematicas, estados, tipos] = await Promise.all([
+    buscarConjuntosAbiertos({ q, tematica, locationState, tipos: tiposElegidos, orden }),
     contarConjuntosPublicados(),
     obtenerTematicasDelCatalogo(),
     obtenerEstadosDelCatalogo(),
+    obtenerTiposDelCatalogo(tiposElegidos),
   ]);
 
-  const activos = [q, tematica, locationState].filter(Boolean).length;
+  const activos = [q, tematica, locationState, tipo].filter(Boolean).length;
+  // Sin resultados con un tipo de dato elegido: si sin ese filtro sí hay, el aviso dice que es por el tipo (2026-11-24).
+  const porElTipo =
+    conjuntos.length === 0 && tiposElegidos.length > 0
+      ? (await buscarConjuntosAbiertos({ q, tematica, locationState, tipos: [], orden })).conjuntos.length > 0
+      : false;
 
   function enlaceCon(cambios: Record<string, string | undefined>) {
     const params = new URLSearchParams();
     if (q) params.set("q", q);
     if (tematica) params.set("tematica", tematica);
     if (locationState) params.set("estado", locationState);
+    if (tipo) params.set("tipo", tipo);
     if (orden !== "recientes") params.set("orden", orden);
     for (const [clave, valor] of Object.entries(cambios)) {
       if (valor) params.set(clave, valor);
@@ -75,46 +91,43 @@ export default async function CatalogoDeDatosPage({
   }
 
   return (
-    <div className="min-h-screen bg-paper">
-      <PublicHeader />
+    <div className="min-h-screen bg-white">
+      <PublicHeader variante="portada" />
 
-      <main className="mx-auto max-w-5xl px-6 pb-24 pt-14">
-        <p className="landing-entrada mb-2 font-mono text-[10.5px] uppercase tracking-widest text-accent">
-          Datos abiertos
-        </p>
-        <h1 style={retraso(80)} className="landing-entrada max-w-2xl text-[32px] font-extrabold leading-tight tracking-tight text-ink">
-          Conjuntos de datos de la comunidad
-        </h1>
-        <p style={retraso(160)} className="landing-entrada mt-4 max-w-2xl text-[14.5px] leading-relaxed text-ink-2">
-          {nf.format(total)} {total === 1 ? "conjunto publicado" : "conjuntos publicados"} a
-          partir de campañas ya cerradas. Cada uno reúne solo aportes aprobados, sin datos que
-          identifiquen a quien participó.
-        </p>
+      <main id="contenido">
+        <div className="mx-auto max-w-[1180px] px-6 pt-14 md:pt-20">
+          <EncabezadoPublico centrado etiqueta="Datos abiertos" titulo="Conjuntos de datos de la comunidad">
+            {nf.format(total)} {total === 1 ? "conjunto listo" : "conjuntos listos"} para explorar y
+            descargar. Nacen de campañas ciudadanas y reúnen solo aportes aprobados: úsalos para
+            investigar, enseñar o tomar mejores decisiones.
+          </EncabezadoPublico>
+        </div>
 
-        <form style={retraso(240)} className="landing-entrada mt-6 flex flex-wrap gap-2.5" action="/datos" method="get">
-          {orden !== "recientes" && <input type="hidden" name="orden" value={orden} />}
-          {tematica && <input type="hidden" name="tematica" value={tematica} />}
-          {locationState && <input type="hidden" name="estado" value={locationState} />}
-          <Input
-            type="search"
-            name="q"
-            defaultValue={q ?? ""}
-            aria-label="Buscar conjuntos de datos"
-            placeholder="Buscar por tema, organización o municipio"
-            className="max-w-sm"
-          />
-          <ButtonLink href="/mis-campanas/nueva" variant="primary">
-            Publicar una campaña
-          </ButtonLink>
-        </form>
+        <FranjaDeCampo style={retraso(240)} className="landing-entrada mt-10">
+          <div className="relative mx-auto max-w-[680px] px-6 py-9">
+            <form className="rounded-[18px] bg-white p-2 shadow-sm" action={`${BASE_PATH}/datos`} method="get">
+              {orden !== "recientes" && <input type="hidden" name="orden" value={orden} />}
+              {tematica && <input type="hidden" name="tematica" value={tematica} />}
+              {locationState && <input type="hidden" name="estado" value={locationState} />}
+              {tipo && <input type="hidden" name="tipo" value={tipo} />}
+              <Input
+                type="search"
+                name="q"
+                defaultValue={q ?? ""}
+                aria-label="Buscar conjuntos de datos"
+                placeholder="Buscar por tema, organización o municipio"
+              />
+            </form>
+          </div>
+        </FranjaDeCampo>
 
-        <div className="mt-8 grid grid-cols-1 gap-8 md:grid-cols-[220px_1fr]">
+        <div className="mx-auto mt-10 grid max-w-[1180px] grid-cols-1 gap-8 px-6 pb-24 md:grid-cols-[220px_1fr]">
           <aside style={retraso(320)} className="landing-entrada flex flex-col gap-6">
             <div>
               <div className="mb-2 flex items-baseline justify-between gap-2">
-                <p className="text-[12.5px] font-semibold text-ink">Filtros</p>
+                <p className="text-[12.5px] font-semibold text-system-900">Filtros</p>
                 {activos > 0 && (
-                  <Link href={enlaceCon({ q: undefined, tematica: undefined, estado: undefined })} className="text-[12.5px] font-medium text-accent hover:underline">
+                  <Link href={enlaceCon({ q: undefined, tematica: undefined, estado: undefined, tipo: undefined })} className="text-[12.5px] font-medium text-brand-600 hover:underline">
                     Limpiar
                   </Link>
                 )}
@@ -123,46 +136,62 @@ export default async function CatalogoDeDatosPage({
 
             {tematicas.length > 0 && (
               <div>
-                <p className="mb-2 text-[11.5px] font-semibold uppercase tracking-wide text-ink-3">
+                <p className={ETIQUETA_DE_FILTRO}>
                   Temática
                 </p>
-                <div className="flex flex-col gap-1">
+                <div className={FILA_DE_FILTROS}>
                   {tematicas.map((t) => (
                     <Link
                       key={t.valor}
                       href={enlaceCon({ tematica: tematica === t.valor ? undefined : t.valor })}
-                      className={`flex items-center justify-between rounded px-2 py-1.5 text-[13px] ${
-                        tematica === t.valor
-                          ? "bg-accent-tint font-semibold text-accent"
-                          : "text-ink-2 hover:bg-sunken"
-                      }`}
+                      className={claseDeFiltro(tematica === t.valor)}
                     >
                       <span>{t.valor}</span>
-                      <span className="font-mono text-[11px] text-ink-3">{t.total}</span>
+                      <span className={claseDeContador(tematica === t.valor)}>{t.total}</span>
                     </Link>
                   ))}
                 </div>
               </div>
             )}
 
+            {tipos.length > 0 && (
+              <div>
+                <p className={ETIQUETA_DE_FILTRO}>
+                  Tipo de dato <span className="font-normal normal-case tracking-normal">(uno o varios)</span>
+                </p>
+                <div className={FILA_DE_FILTROS}>
+                  {tipos.map((t) => {
+                    const elegido = (tiposElegidos as string[]).includes(t.valor);
+                    return (
+                      <Link
+                        key={t.valor}
+                        href={enlaceCon({ tipo: alternarTipo(tipo, t.valor) || undefined })}
+                        aria-current={elegido ? "true" : undefined}
+                        className={claseDeFiltro(elegido)}
+                      >
+                        <span>{DATA_TYPE_LABELS[t.valor as DataType] ?? t.valor}</span>
+                        <span className={claseDeContador(elegido)}>{t.total}</span>
+                      </Link>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             {estados.length > 0 && (
               <div>
-                <p className="mb-2 text-[11.5px] font-semibold uppercase tracking-wide text-ink-3">
+                <p className={ETIQUETA_DE_FILTRO}>
                   Estado
                 </p>
-                <div className="flex flex-col gap-1">
+                <div className={FILA_DE_FILTROS}>
                   {estados.map((e) => (
                     <Link
                       key={e.valor}
                       href={enlaceCon({ estado: locationState === e.valor ? undefined : e.valor })}
-                      className={`flex items-center justify-between rounded px-2 py-1.5 text-[13px] ${
-                        locationState === e.valor
-                          ? "bg-accent-tint font-semibold text-accent"
-                          : "text-ink-2 hover:bg-sunken"
-                      }`}
+                      className={claseDeFiltro(locationState === e.valor)}
                     >
                       <span>{e.valor}</span>
-                      <span className="font-mono text-[11px] text-ink-3">{e.total}</span>
+                      <span className={claseDeContador(locationState === e.valor)}>{e.total}</span>
                     </Link>
                   ))}
                 </div>
@@ -171,72 +200,48 @@ export default async function CatalogoDeDatosPage({
           </aside>
 
           <div>
-            <nav style={retraso(320)} className="landing-entrada mb-4 flex flex-wrap gap-2" aria-label="Ordenar resultados">
+            <nav style={retraso(320)} className="dashboard-nav landing-entrada mb-4 flex w-full min-w-0 flex-nowrap gap-1.5 overflow-x-auto overscroll-x-contain pb-2 [-webkit-overflow-scrolling:touch] md:flex-wrap md:overflow-visible md:pb-0" aria-label="Ordenar resultados">
               {ORDENES.map((o) => (
                 <Link
                   key={o.valor}
                   href={enlaceCon({ orden: o.valor === "recientes" ? undefined : o.valor })}
-                  className={`rounded-pill border px-3 py-1.5 text-[12.5px] font-semibold transition-colors ${
-                    orden === o.valor
-                      ? "border-accent bg-accent text-white"
-                      : "border-line-2 bg-surface text-ink-2 hover:border-accent"
-                  }`}
+                  className={claseDeOrden(orden === o.valor)}
                 >
                   {o.etiqueta}
                 </Link>
               ))}
             </nav>
 
-            <p className="mb-4 font-mono text-[12px] text-ink-2">
+            <p className="mb-4 font-mono text-[12px] text-system-600">
               {nf.format(conjuntos.length)} {conjuntos.length === 1 ? "conjunto" : "conjuntos"}
               {activos > 0 ? ` · ${activos} ${activos === 1 ? "filtro activo" : "filtros activos"}` : ""}
             </p>
 
             {conjuntos.length === 0 ? (
-              <p className="rounded-lg bg-sunken p-4 text-sm text-ink-2">
+              <p className="rounded-[18px] bg-system-100 p-4 text-sm text-system-600">
                 {total === 0
                   ? "Todavía no hay conjuntos de datos publicados: aparecerán aquí en cuanto una campaña se finalice."
-                  : "Ningún conjunto coincide con estos filtros. Prueba quitando alguno o buscando por otro término."}
+                  : porElTipo
+                    ? `${mensajeSinTiposDeDato(tipo, "conjuntos de datos")} Prueba con otro tipo o quita ese filtro.`
+                    : "Ningún conjunto coincide con estos filtros. Prueba quitando alguno o buscando por otro término."}
               </p>
             ) : (
-              <div className="flex flex-col gap-3">
-                {conjuntos.map((c, i) => (
-                  <Link key={c.id} href={`/datos/${c.id}`} {...entradaDeTarjeta(i)}>
-                    <Card className="landing-tarjeta hover:border-accent">
-                      <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <p className="text-[15px] font-bold text-ink">{c.name}</p>
-                          {c.verified && <Tag tone="ok">Verificado</Tag>}
-                        </div>
-                        <Tag tone="ok">{nf.format(c.approvedContributions)} aportes</Tag>
-                      </div>
-                      <p className="mt-1 text-[12.5px] text-ink-2">
-                        {c.organizer || "Sin organización"} ·{" "}
-                        {c.closedAt
-                          ? `cerró el ${new Date(c.closedAt).toLocaleDateString("es-MX", { day: "numeric", month: "short", year: "numeric" })}`
-                          : "sin fecha de cierre"}
-                      </p>
-                      <div className="mt-2.5 flex flex-wrap gap-1.5">
-                        <Tag>{c.tematica || "Sin temática"}</Tag>
-                        {c.formats.length > 0
-                          ? c.formats.map((f) => <Tag key={f}>{f}</Tag>)
-                          : c.dataTypes.map((dt) => <Tag key={dt}>{DATA_TYPE_LABELS[dt] ?? dt}</Tag>)}
-                      </div>
-                      <p className="mt-2.5 font-mono text-[11px] text-ink-3">
-                        {c.sizeLabel} · {nf.format(c.downloads)} descargas
-                        {c.quality != null ? ` · calidad ${c.quality.toFixed(1)}` : ""}
-                        {(c.locationCity || c.locationState) &&
-                          ` · ${[c.locationCity, c.locationState].filter(Boolean).join(", ")}`}
-                      </p>
-                    </Card>
-                  </Link>
-                ))}
-              </div>
+              <ul className="flex flex-col gap-4">
+                {conjuntos.map((c, i) => {
+                  const { className, style } = entradaDeTarjeta(i);
+                  return (
+                    <li key={c.id} className={className} style={style}>
+                      <TarjetaDeConjunto conjunto={c} indice={i} detalle />
+                    </li>
+                  );
+                })}
+              </ul>
             )}
           </div>
         </div>
       </main>
 
+      <ActualizacionEnVivo />
       <PublicFooter />
     </div>
   );

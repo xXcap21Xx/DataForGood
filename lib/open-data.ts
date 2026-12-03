@@ -1,33 +1,45 @@
 import { pool } from "@/lib/db";
+import { columnaDeTipos, condicionDeTipos } from "@/lib/campanas/tipos-de-campana";
+import { NOMBRE_DE_TIPO } from "@/lib/campanas/sistema-opciones";
 import type { DataType } from "@/types";
+import { quienOrganiza } from "@/lib/campanas/organizacion";
+import { textoDelProposito } from "@/lib/campanas/proposito";
+import { sqlDatosPublicados } from "@/lib/campanas/datos-abiertos";
+import { camposDelBanner } from "@/lib/campanas/banner-predeterminado";
 
 /**
- * Un "conjunto de datos abierto" no tiene tabla propia todavía: por ahora es
- * una campaña finalizada, con el tamaño, los formatos, la calidad y las
+ * Un "conjunto de datos abierto" es una campaña terminada que la supervisión
+ * decidió publicar (lib/supervision/datos-abiertos.ts), con el tamaño y las
  * descargas calculados en vivo a partir de `aportes` (ver dominio.md, § 9).
  *
- * TODO(dominio): sigue sin existir un paso explícito de "publicar" (que
- * anonimice o congele el conjunto); esta lectura toma los aportes aceptados
- * de la campaña tal como están hoy en la BD.
+ * TODO(dominio): publicar no anonimiza ni congela el conjunto; esta lectura
+ * toma los aportes aceptados de la campaña tal como están hoy en la BD.
  */
 export interface OpenDataset {
+  bannerVersion?: string;
+  bannerScale: number;
+  bannerPositionX: number;
+  bannerPositionY: number;
   id: string;
   name: string;
   description: string;
+  /** Quién organiza (quienOrganiza): la organización o, si no puso, el nombre del creador. */
   organizer: string;
   tematica: string;
+  /** Para qué se usaron los datos (2026-10-27, lib/campanas/proposito.ts); null en campañas de antes. */
+  proposito: string | null;
   dataTypes: DataType[];
   approvedContributions: number;
+  /** Aprobados con archivo que sigue en MinIO: los que suman al tamaño y salen en el ZIP. */
+  filesCount: number;
   locationCity: string;
   locationState: string;
+  /** Para todo el país (lib/campanas/ubicacion.ts). */
+  todoElPais: boolean;
   closedAt: string | null; // ISO date (end_date)
-  /** Tipos MIME reales de los archivos aceptados, mapeados a una etiqueta corta (JPG, PNG...). */
-  formats: string[];
   sizeBytes: number;
   sizeLabel: string;
   downloads: number;
-  /** Aceptados / (aceptados + rechazados) de la campaña, escalado a 0-10. `null` si no hay dictámenes todavía. */
-  quality: number | null;
   /** La campaña tuvo un supervisor asignado que la llevó a "activa" antes de finalizarse. */
   verified: boolean;
   license: string;
@@ -38,7 +50,7 @@ export const DATA_TYPE_LABELS: Record<DataType, string> = {
   foto: "Foto",
   video: "Video",
   audio: "Audio",
-  documento: "Documento",
+  documento: "Archivo",
 };
 
 /**
@@ -60,6 +72,11 @@ const MIME_FORMAT_LABELS: Record<string, string> = {
   "audio/wav": "WAV",
   "audio/ogg": "OGG",
   "application/pdf": "PDF",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "DOCX",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation": "PPTX",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "XLSX",
+  "application/vnd.ms-excel": "XLS",
+  "text/plain": "TXT",
 };
 
 export function formatMime(mime: string): string {
@@ -85,54 +102,59 @@ export function formatBytes(bytes: number): string {
   return `${unit === 0 ? value : value.toFixed(value < 10 ? 1 : 0)} ${units[unit]}`;
 }
 
-export type OpenDataOrder = "recientes" | "cobertura" | "descargas" | "calidad";
+export type OpenDataOrder = "recientes" | "cobertura" | "descargas";
 
 export interface OpenDataFilters {
   q?: string;
   tematica?: string;
   locationState?: string;
+  /** Uno o varios: salen los conjuntos cuya campaña pidió todos (como /explorar, 2026-11-06). */
+  tipos?: string[];
   orden?: OpenDataOrder;
 }
 
 const SELECT = `
-  SELECT c.id, c.name, c.description, c.tematica, c.tag, c.data_types,
-         c.approved_contributions, c.rejected_contributions,
-         c.location_city, c.location_state, c.organizer, c.creator_name,
-         c.end_date, c.supervisor_id, c.supervisado_por_root, c.downloads_count,
+  SELECT c.id, c.name, c.description, c.tematica, c.tag, c.proposito, c.proposito_otro, ${columnaDeTipos("c")},
+         est.approved_contributions,
+         c.banner_path, c.updated_at, c.banner_scale, c.banner_position_x, c.banner_position_y,
+         c.location_city, c.location_state, c.todo_el_pais, c.organizer, c.creator_name,
+         c.end_date, c.supervisor_id, c.supervisado_por_root, est.downloads_count,
          COALESCE(f.size_bytes, 0) AS size_bytes,
-         COALESCE(f.formats, ARRAY[]::text[]) AS formats
+         COALESCE(f.archivos, 0) AS archivos
   FROM campanas c
+  JOIN campana_estadisticas est ON est.campana_id = c.id
   LEFT JOIN LATERAL (
-    SELECT SUM(a.file_size_bytes)::bigint AS size_bytes,
-           array_agg(DISTINCT a.file_mime_type) FILTER (WHERE a.file_mime_type IS NOT NULL) AS formats
+    SELECT SUM(ar.tamano_bytes)::bigint AS size_bytes,
+           COUNT(*)::int AS archivos
     FROM aportes a
-    WHERE a.campaign_id = c.id AND a.status = 'aceptado'
+    JOIN archivos ar ON ar.id = a.archivo_id
+    -- Solo archivos que siguen en MinIO: uno borrado por moderación no entra al ZIP.
+    WHERE a.campaign_id = c.id AND a.status = 'aceptado' AND ar.borrado_en IS NULL
   ) f ON true
 `;
 
 function mapDataset(row: Record<string, unknown>): OpenDataset {
   const approved = Number(row.approved_contributions ?? 0);
-  const rejected = Number(row.rejected_contributions ?? 0);
-  const dictamenes = approved + rejected;
   const sizeBytes = Number(row.size_bytes ?? 0);
-  const formats = (Array.isArray(row.formats) ? (row.formats as string[]) : []).map(formatMime).sort();
 
   return {
+    ...camposDelBanner(row),
     id: String(row.id ?? ""),
     name: String(row.name ?? ""),
     description: String(row.description ?? ""),
-    organizer: String(row.organizer || row.creator_name || ""),
+    organizer: quienOrganiza({ organizer: row.organizer as string | null, creatorName: row.creator_name as string | null }),
     tematica: String(row.tematica ?? row.tag ?? ""),
+    proposito: textoDelProposito(row.proposito, row.proposito_otro),
     dataTypes: Array.isArray(row.data_types) ? (row.data_types as DataType[]) : [],
     approvedContributions: approved,
+    filesCount: Number(row.archivos ?? 0),
     locationCity: String(row.location_city ?? ""),
     locationState: String(row.location_state ?? ""),
+    todoElPais: row.todo_el_pais === true,
     closedAt: row.end_date ? new Date(String(row.end_date)).toISOString().slice(0, 10) : null,
-    formats,
     sizeBytes,
     sizeLabel: formatBytes(sizeBytes),
     downloads: Number(row.downloads_count ?? 0),
-    quality: dictamenes > 0 ? Math.round((approved / dictamenes) * 100) / 10 : null,
     verified: row.supervisor_id != null || Boolean(row.supervisado_por_root),
     license: OPEN_DATA_LICENSE,
   };
@@ -140,9 +162,8 @@ function mapDataset(row: Record<string, unknown>): OpenDataset {
 
 const ORDER_SQL: Record<OpenDataOrder, string> = {
   recientes: "c.end_date DESC NULLS LAST",
-  cobertura: "c.approved_contributions DESC",
-  descargas: "c.downloads_count DESC",
-  calidad: "(c.approved_contributions::float / NULLIF(c.approved_contributions + c.rejected_contributions, 0)) DESC NULLS LAST",
+  cobertura: "est.approved_contributions DESC",
+  descargas: "est.downloads_count DESC",
 };
 
 // La landing (app/page.tsx) llama estas dos con revalidate = 300, así que se
@@ -153,7 +174,7 @@ export async function buscarConjuntosAbiertos(
   filtros: OpenDataFilters
 ): Promise<{ conjuntos: OpenDataset[] }> {
   try {
-    const condiciones = ["c.status = 'finalizada'"];
+    const condiciones = [sqlDatosPublicados("c")];
     const valores: unknown[] = [];
 
     const q = filtros.q?.trim();
@@ -168,7 +189,12 @@ export async function buscarConjuntosAbiertos(
     }
     if (filtros.locationState) {
       valores.push(filtros.locationState);
-      condiciones.push(`c.location_state = $${valores.length}`);
+      // Una campaña para todo el país también vale en ese estado.
+      condiciones.push(`(c.location_state = $${valores.length} OR c.todo_el_pais)`);
+    }
+    if (filtros.tipos?.length) {
+      valores.push(filtros.tipos);
+      condiciones.push(condicionDeTipos("c", `$${valores.length}`));
     }
 
     const orderBy = ORDER_SQL[filtros.orden ?? "recientes"];
@@ -187,7 +213,7 @@ export async function buscarConjuntosAbiertos(
 /** Total de conjuntos publicados, sin filtros: para distinguir "catálogo vacío" de "sin resultados para este filtro". */
 export async function contarConjuntosPublicados(): Promise<number> {
   try {
-    const result = await pool.query(`SELECT COUNT(*)::int AS total FROM campanas WHERE status = 'finalizada'`);
+    const result = await pool.query(`SELECT COUNT(*)::int AS total FROM campanas WHERE ${sqlDatosPublicados("campanas")}`);
     return Number(result.rows[0]?.total ?? 0);
   } catch {
     return 0;
@@ -195,29 +221,46 @@ export async function contarConjuntosPublicados(): Promise<number> {
 }
 
 export async function obtenerConjuntoAbierto(id: string): Promise<OpenDataset | null> {
-  const result = await pool.query(`${SELECT} WHERE c.id = $1 AND c.status = 'finalizada' LIMIT 1`, [id]);
+  const result = await pool.query(`${SELECT} WHERE c.id = $1 AND ${sqlDatosPublicados("c")} LIMIT 1`, [id]);
   if (result.rowCount === 0) return null;
   return mapDataset(result.rows[0]);
 }
 
-/** Temáticas presentes entre las campañas ya finalizadas, para las facetas del catálogo. */
+/** Temáticas presentes entre las campañas publicadas, para las facetas del catálogo. */
 export async function obtenerTematicasDelCatalogo(): Promise<{ valor: string; total: number }[]> {
   const result = await pool.query(
     `SELECT tematica AS valor, COUNT(*)::int AS total
      FROM campanas
-     WHERE status = 'finalizada' AND tematica IS NOT NULL AND tematica <> ''
+     WHERE ${sqlDatosPublicados("campanas")} AND tematica IS NOT NULL AND tematica <> ''
      GROUP BY tematica
      ORDER BY total DESC, valor ASC`
   );
   return result.rows;
 }
 
-/** Estados presentes entre las campañas ya finalizadas, para las facetas del catálogo. */
+/**
+ * Tipos de dato de las campañas publicadas, para las facetas del catálogo (2026-11-06, como /explorar). Con
+ * tipos elegidos, cada número dice cuántos quedan al sumar ese tipo; salen siempre todos, también en 0, para
+ * que la lista no cambie al filtrar.
+ */
+export async function obtenerTiposDelCatalogo(elegidos: string[] = []): Promise<{ valor: string; total: number }[]> {
+  const result = await pool.query(
+    `SELECT t.tipo AS valor, COUNT(*)::int AS total
+     FROM campanas JOIN campana_tipos t ON t.campana_id = campanas.id
+     WHERE ${sqlDatosPublicados("campanas")} AND ${condicionDeTipos("campanas", "$1")}
+     GROUP BY t.tipo`,
+    [elegidos]
+  );
+  const totales = new Map<string, number>(result.rows.map((r) => [r.valor, r.total]));
+  return Object.keys(NOMBRE_DE_TIPO).map((valor) => ({ valor, total: totales.get(valor) ?? 0 }));
+}
+
+/** Estados presentes entre las campañas publicadas, para las facetas del catálogo. */
 export async function obtenerEstadosDelCatalogo(): Promise<{ valor: string; total: number }[]> {
   const result = await pool.query(
     `SELECT location_state AS valor, COUNT(*)::int AS total
      FROM campanas
-     WHERE status = 'finalizada' AND location_state IS NOT NULL AND location_state <> ''
+     WHERE ${sqlDatosPublicados("campanas")} AND location_state IS NOT NULL AND location_state <> ''
      GROUP BY location_state
      ORDER BY total DESC, valor ASC`
   );

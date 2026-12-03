@@ -1,10 +1,16 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
-import { absoluteUrl } from "@/lib/app-url";
+import { absoluteUrl, hostDeAppOrigin } from "@/lib/app-url";
+import { CABECERA_CSP, nuevoNonce, politicaDePagina } from "@/lib/csp";
 
 const SESSION_COOKIE = "session_token";
 const ROOT_SESSION_COOKIE = "root_session_token";
 const METODOS_SEGUROS = new Set(["GET", "HEAD", "OPTIONS"]);
+// Lo lee app/(dashboard)/layout.tsx: la ficha /campanas/[id] se muestra sin sesión.
+const ENCABEZADO_DETALLE_PUBLICO = "x-public-campaign-detail";
+// Zona de usuario que manda a /entrar sin cookie (las rutas que tenía el matcher hasta el 2026-11-20).
+const ZONA_DE_USUARIO =
+  /^\/(inicio|pendientes|campanas|mis-aportes|mis-campanas|mis-apelaciones|cuenta|progreso|notificaciones|revisiones|supervision)(\/|$)/;
 
 /**
  * Protección CSRF para las mutaciones de /api. La cookie de sesión va con
@@ -13,6 +19,9 @@ const METODOS_SEGUROS = new Set(["GET", "HEAD", "OPTIONS"]);
  * (o con APP_ORIGIN). Los clientes que no son navegador no mandan Origin y
  * no pueden usar la cookie de otra persona, así que se dejan pasar. Las
  * server actions no pasan por aquí: Next ya verifica su Origin.
+ * Desde el 2026-11-20 (hallazgo #5 de las pruebas de seguridad) ya no se
+ * acepta X-Forwarded-Host: lo puede escribir el cliente. Detrás del proxy o
+ * del túnel, el dominio público entra por APP_ORIGIN (que debe estar puesto).
  */
 function origenPermitido(request: NextRequest): boolean {
   const origin = request.headers.get("origin");
@@ -28,9 +37,9 @@ function origenPermitido(request: NextRequest): boolean {
   }
 
   const permitidos = [
-    request.headers.get("x-forwarded-host"),
     request.headers.get("host"),
-    process.env.APP_ORIGIN ? new URL(process.env.APP_ORIGIN).host : null,
+    // Sin lanzar si APP_ORIGIN no es una URL (antes, un valor roto tiraba cada mutación de /api).
+    hostDeAppOrigin(),
   ];
   return permitidos.some((host) => host && host === hostDeOrigen);
 }
@@ -70,14 +79,45 @@ export function proxy(request: NextRequest) {
     return idInvalido(request) ?? NextResponse.next();
   }
 
-  if (pathname.startsWith("/sistema")) {
+  // Páginas: CSP con un nonce nuevo (2026-11-20, lib/csp.ts). Va en la petición, de donde Next lo
+  // toma para sus scripts, y en la respuesta, que es la que aplica el navegador.
+  const nonce = nuevoNonce();
+  const csp = politicaDePagina(nonce);
+
+  // El encabezado del detalle público solo lo pone este proxy: si lo manda el navegador se borra
+  // (2026-11-11). Antes pasaba tal cual y, escrito a mano, abría sin sesión cualquier pantalla de usuario.
+  const encabezados = new Headers(request.headers);
+  encabezados.delete(ENCABEZADO_DETALLE_PUBLICO);
+  encabezados.set(CABECERA_CSP, csp);
+
+  const seguir = () => {
+    const respuesta = NextResponse.next({ request: { headers: encabezados } });
+    respuesta.headers.set(CABECERA_CSP, csp);
+    return respuesta;
+  };
+
+  if (/^\/sistema(\/|$)/.test(pathname)) {
     const hasRootSession = Boolean(request.cookies.get(ROOT_SESSION_COOKIE)?.value);
 
     if (!hasRootSession) {
       return NextResponse.redirect(absoluteUrl("/root"));
     }
 
-    return NextResponse.next();
+    return seguir();
+  }
+
+  // Desde el 2026-11-20 el proxy pasa por todas las páginas (por la CSP), pero solo la zona de
+  // usuario manda a /entrar sin cookie: las mismas rutas que tenía el matcher antes.
+  if (!ZONA_DE_USUARIO.test(pathname)) {
+    return seguir();
+  }
+
+  // El detalle de una campaña pública se puede consultar sin cuenta (desde /explorar), también con una
+  // cookie de sesión vencida o inválida: el layout decide con la sesión real. Las acciones para participar
+  // siguen protegidas por sus propios endpoints y las demás pantallas de usuario siguen pidiendo sesión.
+  if (/^\/campanas\/[1-9]\d*$/.test(pathname)) {
+    encabezados.set(ENCABEZADO_DETALLE_PUBLICO, "1");
+    return seguir();
   }
 
   const hasSession = Boolean(request.cookies.get(SESSION_COOKIE)?.value);
@@ -89,17 +129,17 @@ export function proxy(request: NextRequest) {
     return NextResponse.redirect(absoluteUrl(`/entrar?next=${destino}`));
   }
 
-  return NextResponse.next();
+  return seguir();
 }
 
 export const config = {
+  // Toda página, para la CSP (2026-11-20), menos los archivos estáticos (_next/static, imágenes,
+  // fuentes, sw.js, el manifest...). No se salta el prefetch de <Link>: también debe pasar por aquí
+  // para que nadie meta el encabezado del detalle público.
   matcher: [
     "/api/:path*",
-    "/campanas/:path*",
-    "/mis-aportes/:path*",
-    "/mis-campanas/:path*",
-    "/cuenta/:path*",
-    "/supervision/:path*",
-    "/sistema/:path*",
+    // La portada aparte: con basePath, /dataforgood no entra en el patrón de abajo.
+    "/",
+    "/((?!_next/static|_next/image|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico|woff2?|js|mjs|css|map|txt|xml|json|webmanifest)$).*)",
   ],
 };

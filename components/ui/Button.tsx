@@ -12,10 +12,10 @@ interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 }
 
 const variantClasses: Record<Variant, string> = {
-  primary: "bg-ok text-white border-ok hover:bg-[#0a6244]",
-  secondary: "bg-surface text-ink border-line-2 hover:border-accent",
-  danger: "bg-surface text-danger border-danger hover:bg-danger-tint",
-  ghost: "bg-transparent text-ink-2 border-transparent hover:text-ink",
+  primary: "bg-success-700 text-white border-success-700 hover:bg-success-800",
+  secondary: "bg-white text-system-900 border-system-300 hover:border-brand-600",
+  danger: "bg-white text-error-700 border-error-700 hover:bg-error-50",
+  ghost: "bg-transparent text-system-600 border-transparent hover:text-system-900",
 };
 
 const sizeClasses: Record<Size, string> = {
@@ -24,7 +24,7 @@ const sizeClasses: Record<Size, string> = {
 };
 
 export function buttonClasses(variant: Variant = "secondary", size: Size = "md", className = "") {
-  return `inline-flex items-center justify-center gap-2 rounded-pill border font-bold transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${variantClasses[variant]} ${sizeClasses[size]} ${className}`;
+  return `inline-flex items-center justify-center gap-2 rounded-pill border font-bold transition-[color,background-color,border-color,scale,filter] active:scale-[0.97] active:brightness-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-600 disabled:opacity-45 disabled:cursor-not-allowed ${variantClasses[variant]} ${sizeClasses[size]} ${className}`;
 }
 
 export default function Button({

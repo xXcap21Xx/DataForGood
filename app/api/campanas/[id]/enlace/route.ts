@@ -7,6 +7,7 @@ import { NextResponse } from "next/server";
 import { registrarAuditoria } from "@/lib/auditoria";
 import {
   cambiarPermiteAnonimos,
+  cambiarPorcentajeAnonimos,
   estaVigente,
   obtenerCampanaDelCreador,
   obtenerCampanaParaCompartir,
@@ -14,6 +15,7 @@ import {
   regenerarEnlace,
   urlPublica,
 } from "@/lib/campanas/enlaces";
+import { limiteDeAportesAnonimos, problemaDelPorcentajeElegido } from "@/lib/campanas/tope-anonimos";
 import { getSessionUser } from "@/lib/session";
 
 // GET: el enlace actual (vigente o caducado) para compartirlo, o null si la campaña nunca tuvo.
@@ -42,7 +44,16 @@ export async function GET(_request: Request, context: { params: Promise<{ id: st
             ...(esCreador ? { visitas: enlace.visitas, aportesRecibidos: enlace.aportesRecibidos } : {}),
           }
         : null,
-      campana: { nombre: campana.nombre, status: campana.status, permiteAnonimos: campana.permiteAnonimos },
+      campana: {
+        nombre: campana.nombre,
+        status: campana.status,
+        permiteAnonimos: campana.permiteAnonimos,
+        // Tope de aportes sin cuenta (2026-11-24): el porcentaje que eligió el creador (null = el 10%), la meta de la
+        // que sale y los aportes que da con ella.
+        meta: campana.meta,
+        porcentajeAnonimos: campana.porcentajeAnonimos,
+        topeAnonimos: limiteDeAportesAnonimos(campana.meta, campana.porcentajeAnonimos),
+      },
       viewer: { esCreador },
     });
   } catch (error) {
@@ -86,8 +97,10 @@ export async function POST(_request: Request, context: { params: Promise<{ id: s
   }
 }
 
-// PATCH { permiteAnonimos: boolean }: el creador permite o corta los aportes sin cuenta desde
-// el enlace. Apagarlo no toca los aportes anónimos ya recibidos.
+// PATCH { permiteAnonimos?: boolean, porcentajeAnonimos?: number | null }: el creador permite o corta los aportes
+// sin cuenta desde el enlace (apagarlo no toca los anónimos ya recibidos) y, desde el 2026-11-24, elige qué porcentaje
+// de la meta acepta: un entero de 1 a 100, o null para usar el 10% (lib/campanas/tope-anonimos.ts). Bajarlo por debajo
+// de los que ya llegaron no borra ninguno: solo deja de recibir más.
 export async function PATCH(request: Request, context: { params: Promise<{ id: string }> }) {
   try {
     const { id } = await context.params;
@@ -95,24 +108,44 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     if (!user) return NextResponse.json({ error: "Debes iniciar sesión" }, { status: 401 });
 
     const body = await request.json().catch(() => ({}));
-    if (typeof body.permiteAnonimos !== "boolean") {
+    const cambiaPermiso = body.permiteAnonimos !== undefined;
+    const cambiaLimite = body.porcentajeAnonimos !== undefined;
+    if (!cambiaPermiso && !cambiaLimite) {
+      return NextResponse.json({ error: "Manda permiteAnonimos o porcentajeAnonimos" }, { status: 400 });
+    }
+    if (cambiaPermiso && typeof body.permiteAnonimos !== "boolean") {
       return NextResponse.json({ error: "permiteAnonimos debe ser true o false" }, { status: 400 });
     }
 
-    const campana = await obtenerCampanaDelCreador(id, user.id);
-    if (!campana) {
+    const campana = await obtenerCampanaParaCompartir(id);
+    if (!campana || campana.creadorId !== Number(user.id)) {
       return NextResponse.json({ error: "Solo quien creó la campaña puede cambiar esto" }, { status: 403 });
     }
+    if (cambiaLimite) {
+      const problema = problemaDelPorcentajeElegido(body.porcentajeAnonimos);
+      if (problema) return NextResponse.json({ error: problema }, { status: 400 });
+    }
 
-    await cambiarPermiteAnonimos(campana.id, body.permiteAnonimos);
+    if (cambiaPermiso) await cambiarPermiteAnonimos(campana.id, body.permiteAnonimos);
+    if (cambiaLimite) await cambiarPorcentajeAnonimos(campana.id, body.porcentajeAnonimos);
     await registrarAuditoria({
       actor: { tipo: "usuario", id: Number(user.id) },
-      accion: "campana.anonimos_cambiar",
+      accion: cambiaLimite ? "campana.anonimos_limite" : "campana.anonimos_cambiar",
       objetivo: { tipo: "campana", id: campana.id },
-      detalle: { permiteAnonimos: body.permiteAnonimos },
+      detalle: {
+        ...(cambiaPermiso ? { permiteAnonimos: body.permiteAnonimos } : {}),
+        ...(cambiaLimite ? { porcentajeAnonimos: body.porcentajeAnonimos, antes: campana.porcentajeAnonimos } : {}),
+      },
     });
 
-    return NextResponse.json({ data: { permiteAnonimos: body.permiteAnonimos } });
+    const porcentaje: number | null = cambiaLimite ? body.porcentajeAnonimos : campana.porcentajeAnonimos;
+    return NextResponse.json({
+      data: {
+        permiteAnonimos: cambiaPermiso ? body.permiteAnonimos : campana.permiteAnonimos,
+        porcentajeAnonimos: porcentaje,
+        topeAnonimos: limiteDeAportesAnonimos(campana.meta, porcentaje),
+      },
+    });
   } catch (error) {
     console.error("Error cambiando los aportes sin cuenta", error);
     return NextResponse.json({ error: "No se pudo guardar el cambio" }, { status: 500 });

@@ -179,6 +179,48 @@
       "metaSortKey": 7
     },
     {
+      "_id": "req_44",
+      "_type": "request",
+      "parentId": "fld_auth",
+      "name": "Recuperar contraseña: pedir código",
+      "method": "POST",
+      "url": "{{ _.base }}/api/auth/recuperar",
+      "headers": [
+        {
+          "name": "Content-Type",
+          "value": "application/json"
+        }
+      ],
+      "parameters": [],
+      "body": {
+        "mimeType": "application/json",
+        "text": "{\n  \"email\": \"persona@correo.com\"\n}"
+      },
+      "description": "Responde igual exista o no la cuenta.",
+      "metaSortKey": 7.1
+    },
+    {
+      "_id": "req_45",
+      "_type": "request",
+      "parentId": "fld_auth",
+      "name": "Recuperar contraseña: cambiarla",
+      "method": "POST",
+      "url": "{{ _.base }}/api/auth/recuperar/restablecer",
+      "headers": [
+        {
+          "name": "Content-Type",
+          "value": "application/json"
+        }
+      ],
+      "parameters": [],
+      "body": {
+        "mimeType": "application/json",
+        "text": "{\n  \"email\": \"persona@correo.com\",\n  \"codigo\": \"123456\",\n  \"nueva\": \"Nueva#2026\"\n}"
+      },
+      "description": "Cierra todas las sesiones de la cuenta; no abre una nueva.",
+      "metaSortKey": 7.2
+    },
+    {
       "_id": "req_13",
       "_type": "request",
       "parentId": "fld_auth",
@@ -282,9 +324,9 @@
       "parameters": [],
       "body": {
         "mimeType": "application/json",
-        "text": "{\n  \"name\": \"Baches en Tepic\",\n  \"description\": \"Fotos de baches en calles de la ciudad\",\n  \"tematica\": \"infraestructura\",\n  \"dataTypes\": [\n    \"foto\"\n  ],\n  \"checklistSecciones\": [\n    {\n      \"titulo\": \"Tamaño del bache\",\n      \"opciones\": [\n        \"Chico\",\n        \"Mediano\",\n        \"Grande\"\n      ]\n    }\n  ],\n  \"goalContributions\": 100,\n  \"quotaPerUser\": 5,\n  \"xpPerContribution\": 30,\n  \"startDate\": \"2026-10-01\",\n  \"startTime\": \"08:00\",\n  \"endDate\": \"2026-10-31\",\n  \"endTime\": \"20:00\",\n  \"locationState\": \"Nayarit\",\n  \"locationCity\": \"Tepic\",\n  \"locationColonia\": \"\",\n  \"organizer\": \"\",\n  \"status\": \"en_revision\"\n}"
+        "text": "{\n  \"name\": \"Baches en Tepic\",\n  \"description\": \"Fotos de baches en calles de la ciudad\",\n  \"tematica\": \"infraestructura\",\n  \"dataTypes\": [\n    \"foto\"\n  ],\n  \"checklistSecciones\": [\n    {\n      \"titulo\": \"Tamaño del bache\",\n      \"opciones\": [\n        \"Chico\",\n        \"Mediano\",\n        \"Grande\"\n      ]\n    }\n  ],\n  \"goalContributions\": 100,\n  \"quotaPerUser\": 5,\n  \"xpPerContribution\": 30,\n  \"startDate\": \"2026-10-01\",\n  \"endDate\": \"2026-10-31\",\n  \"locationState\": \"Nayarit\",\n  \"locationCity\": \"Tepic\",\n  \"locationColonia\": \"\",\n  \"organizer\": \"\",\n  \"status\": \"en_revision\"\n}"
       },
-      "description": "status: borrador, en_revision, aceptada, activa, pausada, finalizada, rechazada. dataTypes: texto, foto, video, audio, documento. checklistSecciones: cero o más checklists { titulo, opciones } además de la descripción obligatoria del aporte.",
+      "description": "status: borrador, en_revision, aceptada, activa, pausada, finalizada, rechazada. dataTypes: texto, foto, video, audio, documento. checklistSecciones: cero o más checklists { titulo, opciones } además de la descripción obligatoria del aporte. startTime/endTime se ignoran al crear: se usa la hora de Tepic del momento de creación.",
       "metaSortKey": 11
     },
     {
@@ -343,6 +385,19 @@
       "metaSortKey": 14
     },
     {
+      "_id": "req_campana_eliminar",
+      "_type": "request",
+      "parentId": "fld_campanas",
+      "name": "Eliminar campaña sin aportes",
+      "method": "DELETE",
+      "url": "{{ _.base }}/api/campanas/{{ _.campanaId }}",
+      "headers": [],
+      "parameters": [],
+      "body": {},
+      "description": "Solo el creador. La campaña debe estar vacía de aportes, sin importar su estado. Registra campana.eliminar.",
+      "metaSortKey": 14.5
+    },
+    {
       "_id": "req_20",
       "_type": "request",
       "parentId": "fld_campanas",
@@ -381,7 +436,7 @@
         "mimeType": "application/json",
         "text": "{\n  \"action\": \"rechazada\",\n  \"motivo\": \"Motivo de la decisión\"\n}"
       },
-      "description": "action: aceptada, rechazada o reportada.",
+      "description": "action: aceptada o rechazada. Al rechazar: motivoDeLista y/o motivo, y sancion opcional (STRIKE, SUSPENSION_TEMPORAL con dias 2 o 7, BANEO_DE_CAMPANA).",
       "metaSortKey": 16
     },
     {
@@ -660,13 +715,21 @@
             "value": "Bache grande frente a la escuela"
           },
           {
+            "name": "aceptaUso",
+            "value": "si"
+          },
+          {
+            "name": "confirmaContenido",
+            "value": "si"
+          },
+          {
             "name": "file",
             "type": "file",
             "fileName": ""
           }
         ]
       },
-      "description": "Elige el archivo en el campo file: .jpg/.jpeg/.png, máximo 10 MB.",
+      "description": "Elige el archivo en el campo file, de un tipo que acepte la campaña: foto .jpg/.png (10 MB), video .mp4/.mov/.webm (50 MB), audio .mp3/.m4a/.wav/.ogg (20 MB), documento .pdf/.docx (20 MB), texto .txt (1 MB). Si la campaña acepta texto, file es opcional.",
       "metaSortKey": 25
     },
     {
@@ -689,6 +752,14 @@
           {
             "name": "description",
             "value": "Foto tomada sin cuenta"
+          },
+          {
+            "name": "aceptaUso",
+            "value": "si"
+          },
+          {
+            "name": "confirmaContenido",
+            "value": "si"
           },
           {
             "name": "file",
@@ -915,6 +986,40 @@
       "metaSortKey": 34.5
     },
     {
+      "_id": "req_contrasena_codigo",
+      "_type": "request",
+      "parentId": "fld_otros",
+      "name": "Enviar código para poner contraseña (crearla o cambiarla sin la actual)",
+      "method": "POST",
+      "url": "{{ _.base }}/api/usuarios/{{ _.usuarioId }}/contrasena/codigo",
+      "headers": [],
+      "parameters": [],
+      "body": {},
+      "description": "Solo la cuenta propia. Uno cada 60 s.",
+      "metaSortKey": 34.6
+    },
+    {
+      "_id": "req_contrasena_crear",
+      "_type": "request",
+      "parentId": "fld_otros",
+      "name": "Poner contraseña con el código (crearla o cambiarla sin la actual)",
+      "method": "POST",
+      "url": "{{ _.base }}/api/usuarios/{{ _.usuarioId }}/contrasena",
+      "headers": [
+        {
+          "name": "Content-Type",
+          "value": "application/json"
+        }
+      ],
+      "parameters": [],
+      "body": {
+        "mimeType": "application/json",
+        "text": "{\n  \"codigo\": \"123456\",\n  \"nueva\": \"ContraseñaNueva1!\"\n}"
+      },
+      "description": "Con el código del correo. La sesión sigue abierta.",
+      "metaSortKey": 34.7
+    },
+    {
       "_id": "req_usuario_baja",
       "_type": "request",
       "parentId": "fld_otros",
@@ -954,12 +1059,161 @@
       "parentId": "fld_otros",
       "name": "Notificaciones",
       "method": "GET",
+      "url": "{{ _.base }}/api/notificaciones?pagina=1&porPagina=20&filtro=todas",
+      "headers": [],
+      "parameters": [],
+      "body": {},
+      "description": "Una página de notificaciones y el total sin leer (noLeidas). filtro: todas | no-leidas.",
+      "metaSortKey": 36
+    },
+    {
+      "_id": "req_41_marcar_todas",
+      "_type": "request",
+      "parentId": "fld_otros",
+      "name": "Marcar todas las notificaciones como leídas",
+      "method": "PATCH",
+      "url": "{{ _.base }}/api/notificaciones",
+      "headers": [
+        {
+          "name": "Content-Type",
+          "value": "application/json"
+        }
+      ],
+      "parameters": [],
+      "body": {
+        "mimeType": "application/json",
+        "text": "{\n  \"leidas\": \"todas\"\n}"
+      },
+      "description": "",
+      "metaSortKey": 36.1
+    },
+    {
+      "_id": "req_41_marcar",
+      "_type": "request",
+      "parentId": "fld_otros",
+      "name": "Marcar notificación como leída o no leída",
+      "method": "PATCH",
+      "url": "{{ _.base }}/api/notificaciones/{{ _.notificacionId }}",
+      "headers": [
+        {
+          "name": "Content-Type",
+          "value": "application/json"
+        }
+      ],
+      "parameters": [],
+      "body": {
+        "mimeType": "application/json",
+        "text": "{\n  \"leida\": true\n}"
+      },
+      "description": "",
+      "metaSortKey": 36.2
+    },
+    {
+      "_id": "req_41_borrar",
+      "_type": "request",
+      "parentId": "fld_otros",
+      "name": "Borrar notificación",
+      "method": "DELETE",
+      "url": "{{ _.base }}/api/notificaciones/{{ _.notificacionId }}",
+      "headers": [],
+      "parameters": [],
+      "body": {},
+      "description": "Una invitación de revisor sin aceptar no se borra (409).",
+      "metaSortKey": 36.3
+    },
+    {
+      "_id": "req_41_limpiar",
+      "_type": "request",
+      "parentId": "fld_otros",
+      "name": "Limpiar notificaciones leídas y viejas",
+      "method": "DELETE",
       "url": "{{ _.base }}/api/notificaciones",
       "headers": [],
       "parameters": [],
       "body": {},
+      "description": "Borra las leídas y las de más de 30 días; conserva una invitación de revisor sin aceptar. Responde { borradas }.",
+      "metaSortKey": 36.31
+    },
+    {
+      "_id": "req_tematicas",
+      "_type": "request",
+      "parentId": "fld_otros",
+      "name": "Catálogo de temáticas",
+      "method": "GET",
+      "url": "{{ _.base }}/api/tematicas",
+      "headers": [],
+      "parameters": [],
+      "body": {},
+      "description": "Las 23 base y las que salieron de los textos de intereses, sin las ocultas.",
+      "metaSortKey": 36.35
+    },
+    {
+      "_id": "req_eventos",
+      "_type": "request",
+      "parentId": "fld_otros",
+      "name": "Actualización en vivo (long polling)",
+      "method": "GET",
+      "url": "{{ _.base }}/api/eventos",
+      "headers": [],
+      "parameters": [],
+      "body": {},
+      "description": "Sin parámetros: último id y versión. Con ?desde=<id>&version=<n>: espera hasta 25 s a una notificación nueva o a un cambio de contenido y responde { tipos, ultimoId, version }.",
+      "metaSortKey": 36.4
+    },
+    {
+      "_id": "req_push_llave",
+      "_type": "request",
+      "parentId": "fld_otros",
+      "name": "Push: llave pública VAPID",
+      "method": "GET",
+      "url": "{{ _.base }}/api/push",
+      "headers": [],
+      "parameters": [],
+      "body": {},
+      "description": "null si el servidor no tiene llaves VAPID.",
+      "metaSortKey": 36.4
+    },
+    {
+      "_id": "req_push_activar",
+      "_type": "request",
+      "parentId": "fld_otros",
+      "name": "Push: activar en este navegador",
+      "method": "POST",
+      "url": "{{ _.base }}/api/push",
+      "headers": [
+        {
+          "name": "Content-Type",
+          "value": "application/json"
+        }
+      ],
+      "parameters": [],
+      "body": {
+        "mimeType": "application/json",
+        "text": "{\n  \"subscription\": {\n    \"endpoint\": \"https://fcm.googleapis.com/fcm/send/...\",\n    \"keys\": { \"p256dh\": \"...\", \"auth\": \"...\" }\n  }\n}"
+      },
+      "description": "La suscripción la genera el navegador (PushSubscription.toJSON()). Solo endpoints de Google, Apple, Mozilla o Microsoft.",
+      "metaSortKey": 36.5
+    },
+    {
+      "_id": "req_push_quitar",
+      "_type": "request",
+      "parentId": "fld_otros",
+      "name": "Push: desactivar en este navegador",
+      "method": "DELETE",
+      "url": "{{ _.base }}/api/push",
+      "headers": [
+        {
+          "name": "Content-Type",
+          "value": "application/json"
+        }
+      ],
+      "parameters": [],
+      "body": {
+        "mimeType": "application/json",
+        "text": "{\n  \"endpoint\": \"https://fcm.googleapis.com/fcm/send/...\"\n}"
+      },
       "description": "",
-      "metaSortKey": 36
+      "metaSortKey": 36.6
     },
     {
       "_id": "req_42",

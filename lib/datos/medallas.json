@@ -1,0 +1,219 @@
+{
+  "medallas": [
+    {
+      "clave": "bosque_de_datos",
+      "nombre": "Bosque de Datos",
+      "grupo": "aportes",
+      "mide": "aportes_aceptados",
+      "activa": true,
+      "descripcion": "Crece con cada aporte aceptado.",
+      "niveles": [
+        { "nombre": "Semilla", "umbral": 5 },
+        { "nombre": "Brote", "umbral": 15 },
+        { "nombre": "Arbusto", "umbral": 35 },
+        { "nombre": "Árbol", "umbral": 60 },
+        { "nombre": "Bosque", "umbral": 100 }
+      ]
+    },
+    {
+      "clave": "supernova",
+      "nombre": "Supernova",
+      "grupo": "calidad",
+      "mide": "aportes_excepcionales",
+      "activa": true,
+      "descripcion": "Reconoce los aportes de calidad excepcional.",
+      "niveles": [
+        { "nombre": "Chispa", "umbral": 1 },
+        { "nombre": "Destello", "umbral": 3 },
+        { "nombre": "Centella", "umbral": 7 },
+        { "nombre": "Aurora", "umbral": 12 },
+        { "nombre": "Supernova", "umbral": 20 }
+      ]
+    },
+    {
+      "clave": "llama_constante",
+      "nombre": "Llama Constante",
+      "grupo": "constancia",
+      "mide": "racha_maxima",
+      "activa": true,
+      "descripcion": "Se alimenta de la racha máxima, en días.",
+      "niveles": [
+        { "nombre": "Pabilo", "umbral": 1 },
+        { "nombre": "Vela", "umbral": 3 },
+        { "nombre": "Antorcha", "umbral": 7 },
+        { "nombre": "Hoguera", "umbral": 12 },
+        { "nombre": "Faro", "umbral": 21 }
+      ]
+    },
+    {
+      "clave": "cumbres",
+      "nombre": "Cumbres",
+      "grupo": "campanas",
+      "mide": "campanas_completadas",
+      "activa": true,
+      "descripcion": "Avanza al completar la cuota de campañas.",
+      "niveles": [
+        { "nombre": "Colina", "umbral": 1 },
+        { "nombre": "Loma", "umbral": 3 },
+        { "nombre": "Cerro", "umbral": 7 },
+        { "nombre": "Montaña", "umbral": 15 },
+        { "nombre": "Cordillera", "umbral": 30 }
+      ]
+    },
+    {
+      "clave": "brujula_de_causas",
+      "nombre": "Brújula de Causas",
+      "grupo": "campanas",
+      "mide": "campanas_distintas",
+      "activa": true,
+      "descripcion": "Premia el primer aporte aceptado en campañas distintas.",
+      "niveles": [
+        { "nombre": "Mapa", "umbral": 1 },
+        { "nombre": "Brújula", "umbral": 3 },
+        { "nombre": "Sextante", "umbral": 6 },
+        { "nombre": "Astrolabio", "umbral": 12 },
+        { "nombre": "Rosa de los Vientos", "umbral": 20 }
+      ]
+    },
+    {
+      "clave": "energia_de_impacto",
+      "nombre": "Energía de Impacto",
+      "grupo": "aportes",
+      "mide": "exp_total",
+      "activa": true,
+      "descripcion": "Evoluciona con la EXP total acumulada.",
+      "niveles": [
+        { "nombre": "Pila", "umbral": 50 },
+        { "nombre": "Dínamo", "umbral": 250 },
+        { "nombre": "Turbina", "umbral": 700 },
+        { "nombre": "Reactor", "umbral": 1200 },
+        { "nombre": "Sol", "umbral": 2000 }
+      ]
+    },
+    {
+      "clave": "orquesta_de_datos",
+      "nombre": "Orquesta de Datos",
+      "grupo": "aportes",
+      "mide": "tipos_distintos",
+      "activa": true,
+      "descripcion": "Premia tener aportes aceptados de tipos de dato distintos.",
+      "niveles": [
+        { "nombre": "Duo", "umbral": 2 },
+        { "nombre": "Trio", "umbral": 3 },
+        { "nombre": "Cuarteto", "umbral": 4 },
+        { "nombre": "Orquesta", "umbral": 5, "ilustracion": "5-orquesta" }
+      ]
+    },
+    {
+      "clave": "pulso_firme",
+      "nombre": "Pulso Firme",
+      "grupo": "constancia",
+      "mide": "aceptados_consecutivos",
+      "activa": true,
+      "descripcion": "Aportes aceptados seguidos.",
+      "niveles": [
+        { "nombre": "Nivel 1", "umbral": 5 },
+        { "nombre": "Nivel 2", "umbral": 10 },
+        { "nombre": "Nivel 3", "umbral": 25 },
+        { "nombre": "Nivel 4", "umbral": 50 },
+        { "nombre": "Nivel 5", "umbral": 100 }
+      ]
+    },
+    {
+      "clave": "fenix",
+      "nombre": "Fénix",
+      "grupo": "constancia",
+      "mide": "rachas_recuperadas",
+      "activa": true,
+      "descripcion": "Reavivar tu racha con un aporte después de perderla.",
+      "niveles": [
+        { "nombre": "Ceniza", "umbral": 1 },
+        { "nombre": "Brasa", "umbral": 2 },
+        { "nombre": "Fénix", "umbral": 3 }
+      ]
+    },
+    {
+      "clave": "carga_maxima",
+      "nombre": "Carga Máxima",
+      "grupo": "aportes",
+      "mide": "aportes_en_potenciador",
+      "activa": true,
+      "descripcion": "Aportes aceptados enviados durante un solo potenciador.",
+      "niveles": [
+        { "nombre": "Nivel 1", "umbral": 3 },
+        { "nombre": "Nivel 2", "umbral": 5 },
+        { "nombre": "Nivel 3", "umbral": 8 }
+      ]
+    },
+    {
+      "clave": "aliado_de_causas",
+      "nombre": "Aliado de Causas",
+      "grupo": "campanas",
+      "mide": "tematicas_distintas",
+      "activa": true,
+      "descripcion": "Premia tener aportes aceptados en temáticas distintas.",
+      "niveles": [
+        { "nombre": "Nivel 1", "umbral": 2 },
+        { "nombre": "Nivel 2", "umbral": 4 },
+        { "nombre": "Nivel 3", "umbral": 6 },
+        { "nombre": "Nivel 4", "umbral": 8 }
+      ]
+    },
+    {
+      "clave": "ojo_de_campo",
+      "nombre": "Ojo de Campo",
+      "grupo": "aportes",
+      "mide": "multimedia_aceptados",
+      "activa": true,
+      "descripcion": "Fotos, videos y audios aceptados.",
+      "niveles": [
+        { "nombre": "Mirada", "umbral": 3 },
+        { "nombre": "Lente", "umbral": 10 },
+        { "nombre": "Catalejo", "umbral": 25 },
+        { "nombre": "Telescopio", "umbral": 45 },
+        { "nombre": "Observatorio", "umbral": 75 }
+      ]
+    },
+    {
+      "clave": "archivo_vivo",
+      "nombre": "Archivo Vivo",
+      "grupo": "calidad",
+      "mide": "textos_descritos",
+      "activa": true,
+      "descripcion": "Textos y documentos aceptados con descripción de 120 caracteres o más.",
+      "niveles": [
+        { "nombre": "Apunte", "umbral": 3 },
+        { "nombre": "Folio", "umbral": 10 },
+        { "nombre": "Cuaderno", "umbral": 25 },
+        { "nombre": "Bitácora", "umbral": 45 },
+        { "nombre": "Archivo", "umbral": 75 }
+      ]
+    },
+    {
+      "clave": "huella_pionera",
+      "nombre": "Huella Pionera",
+      "grupo": "campanas",
+      "mide": "campanas_pioneras",
+      "activa": true,
+      "descripcion": "Campañas en las que tu aporte aceptado está entre los 10 primeros aceptados.",
+      "niveles": [
+        { "nombre": "Sendero", "umbral": 1 },
+        { "nombre": "Brecha", "umbral": 3 },
+        { "nombre": "Ruta", "umbral": 7 },
+        { "nombre": "Expedición", "umbral": 12 },
+        { "nombre": "Frontera", "umbral": 20 }
+      ]
+    },
+    {
+      "clave": "tres_caminos",
+      "nombre": "Tres Caminos",
+      "grupo": "calidad",
+      "mide": "logros_de_enfoque",
+      "activa": false,
+      "descripcion": "Llegar al primer nivel de los tres logros de enfoque.",
+      "niveles": [
+        { "nombre": "Tres Caminos", "umbral": 3 }
+      ]
+    }
+  ]
+}

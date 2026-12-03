@@ -7,7 +7,7 @@ import type { Pestana } from "@/components/sistema/subtabs";
  */
 
 export const PESTANAS_CAMPANAS: Pestana[] = [
-  { href: "/sistema/campanas/dashboard", etiqueta: "Dashboard" },
+  { href: "/sistema/campanas/dashboard", etiqueta: "Tablero" },
   { href: "/sistema/campanas", etiqueta: "Listado" },
 ];
 
@@ -30,8 +30,9 @@ type TonoDeEtiqueta = "default" | "ok" | "warn" | "danger";
 
 export const ETIQUETA_DE_CAMPANA: Record<EstadoDeCampana, { texto: string; tono: TonoDeEtiqueta }> = {
   activa: { texto: "Activa", tono: "ok" },
-  // Aceptada por el supervisor con fecha de inicio futura: se activa sola ese día.
-  aceptada: { texto: "Programada", tono: "ok" },
+  // Aceptada por la supervisión: espera a que el creador la active o, ya programada, a su fecha de inicio
+  // (2026-10-31; antes decía "Programada", porque solo la había con inicio futuro).
+  aceptada: { texto: "Aceptada", tono: "ok" },
   pausada: { texto: "Pausada", tono: "warn" },
   en_revision: { texto: "En revisión", tono: "warn" },
   borrador: { texto: "Borrador", tono: "default" },
@@ -53,7 +54,7 @@ export const NOMBRE_DE_TIPO: Record<TipoDeDato, string> = {
   foto: "Foto",
   video: "Video",
   audio: "Audio",
-  documento: "Documento",
+  documento: "Archivo",
   texto: "Texto",
 };
 
@@ -67,6 +68,9 @@ export const ORDENES_DE_CAMPANA = [
   { valor: "participantes", etiqueta: "Más participantes" },
   { valor: "aportes", etiqueta: "Más aportes" },
   { valor: "avance", etiqueta: "Mayor avance" },
+  // 2026-11-04, a pedido del usuario: las que más necesitan aportes.
+  { valor: "menor_avance", etiqueta: "Menor avance" },
+  { valor: "menos_aportes", etiqueta: "Menos aportes" },
   { valor: "vence", etiqueta: "Vence antes" },
 ];
 
@@ -84,6 +88,49 @@ export function esTipo(v?: string): TipoDeDato | undefined {
   return v && v in NOMBRE_DE_TIPO ? (v as TipoDeDato) : undefined;
 }
 
+/**
+ * Filtro de tipo de dato con varios a la vez (2026-11-03): en la URL y en las barras de filtros son los
+ * tipos separados por comas ("foto,video"). Devuelve los conocidos, sin repetir y en el orden de
+ * NOMBRE_DE_TIPO; lo demás se ignora. Cada tipo marcado reduce la lista: salen las campañas que los
+ * piden todos, aunque pidan alguno más.
+ */
+export function tiposDesde(v?: string | string[] | null): TipoDeDato[] {
+  const elegidos = String(v ?? "").split(",");
+  return (Object.keys(NOMBRE_DE_TIPO) as TipoDeDato[]).filter((t) => elegidos.includes(t));
+}
+
+/** Marca o desmarca un tipo en el filtro; devuelve el valor nuevo ("" = todos). */
+export function alternarTipo(actual: string | undefined, tipo: string): string {
+  const elegidos: string[] = tiposDesde(actual);
+  const siguiente = elegidos.includes(tipo) ? elegidos.filter((t) => t !== tipo) : [...elegidos, tipo];
+  return tiposDesde(siguiente.join(",")).join(",");
+}
+
+/** Nombres de los tipos del filtro para un texto: "Foto y Video". */
+export function nombresDeTipos(v?: string | null): string {
+  const nombres = tiposDesde(v).map((t) => NOMBRE_DE_TIPO[t]);
+  return nombres.length > 1 ? `${nombres.slice(0, -1).join(", ")} y ${nombres[nombres.length - 1]}` : (nombres[0] ?? "");
+}
+
+/**
+ * Lista vacía por el filtro de tipo de dato (2026-11-24, a pedido del usuario; el mismo texto en todas las
+ * pantallas que filtran campañas por tipo). `cosas` es lo que se lista ("campañas", "conjuntos de datos").
+ * Quien lo usa lo muestra solo si sin el filtro de tipo sí habría resultados: si no, la causa es otra.
+ */
+export function mensajeSinTiposDeDato(
+  tipo: string | null | undefined,
+  cosas = "campañas",
+  modo: "todos" | "alguno" = "todos",
+): string {
+  const tipos = tiposDesde(tipo);
+  if (tipos.length === 0) return "";
+  return tipos.length === 1
+    ? `No hay ${cosas} con ese tipo de dato (${nombresDeTipos(tipo)}).`
+    : modo === "alguno"
+      ? `No hay ${cosas} con alguno de estos tipos de dato (${nombresDeTipos(tipo)}).`
+      : `No hay ${cosas} con esos tipos de datos a la vez (${nombresDeTipos(tipo)}).`;
+}
+
 export type FilaDeCampana = {
   id: string;
   nombre: string;
@@ -93,9 +140,22 @@ export type FilaDeCampana = {
   estado: EstadoDeCampana;
   participantes: number;
   aportes: number;
+  /** Los que cuentan para la meta (./meta.ts). */
+  aprobados: number;
   meta: number;
   /** "YYYY-MM-DD"; null si la campaña no tiene fecha de cierre. */
   venceEn: string | null;
+  /** Para la tarjeta de /supervisar en el listado (2026-11-26): banner (`camposDelBanner`), supervisor y ubicación. */
+  hasBanner: boolean;
+  bannerVersion?: string;
+  bannerScale: number;
+  bannerPositionX: number;
+  bannerPositionY: number;
+  /** "SuperUsuario", el nombre del supervisor o null si nadie la supervisa. */
+  supervisadaPor: string | null;
+  todoElPais: boolean;
+  municipio: string;
+  estadoGeografico: string;
 };
 
 export type DashboardDeCampanas = {
@@ -115,16 +175,19 @@ export type DashboardDeCampanas = {
     duracionMediaEnDias: number | null;
     antiguedadMediaEnDias: number | null;
   };
+  /** Las 5 activas con más participantes (2026-11-30; antes 3). */
   masParticipacion: FilaDeCampana[];
+  /** Activas que todavía no reciben ningún aporte (2026-11-30). */
+  activasSinAportes: number;
+  /** Finalizadas con meta, y cuántas la alcanzaron (aprobados >= meta) (2026-11-30). */
+  finalizadas: { conMeta: number; alcanzaronMeta: number };
   cortadoEn: Date;
 };
 
 /* ── formato ────────────────────────────────────────────────────────────── */
 
-export function porcentajeDeMeta(aportes: number, meta: number): number {
-  if (meta <= 0) return 0;
-  return Math.min(100, Math.round((aportes / meta) * 100));
-}
+// La regla de la meta (solo aprobados) vive en ./meta.ts.
+export { porcentajeDeMeta } from "./meta";
 
 /** "YYYY-MM-DD" de hoy en la hora local del servidor, igual que lib/campaign-date. */
 export function hoyLocal(): string {

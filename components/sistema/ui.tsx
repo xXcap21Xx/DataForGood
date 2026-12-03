@@ -12,7 +12,7 @@ export function formatearNumero(n: number): string {
 }
 
 const CLASES_ENLACE_BOTON =
-  "inline-flex items-center justify-center gap-1.5 rounded-pill border border-line-2 bg-surface px-3.5 py-1.5 text-[12.5px] font-semibold text-ink transition-colors hover:border-ink-3 hover:bg-sunken";
+  "inline-flex items-center justify-center gap-1.5 rounded-pill border border-system-300 bg-white px-3.5 py-1.5 text-[12.5px] font-semibold text-system-900 transition-colors hover:border-system-400 hover:bg-system-100";
 
 /** Link con la misma apariencia de botón secundario que ya usa `/sistema`. */
 export function EnlaceBoton({ href, children }: { href: string; children: ReactNode }) {
@@ -25,13 +25,19 @@ export function EnlaceBoton({ href, children }: { href: string; children: ReactN
 
 /* ── encabezado ─────────────────────────────────────────────────────────── */
 
+/**
+ * Encabezado de una pantalla del panel. `descripcion` (2026-11-25, a pedido del usuario: todo título lleva debajo
+ * qué se está viendo) es la frase que explica la pantalla; `subtitulo` queda para los datos (totales, corte, campaña).
+ */
 export function Encabezado({
   titulo,
+  descripcion,
   subtitulo,
   subtituloMono = false,
   acciones,
 }: {
   titulo: string;
+  descripcion?: ReactNode;
   subtitulo?: string;
   subtituloMono?: boolean;
   acciones?: ReactNode;
@@ -39,9 +45,10 @@ export function Encabezado({
   return (
     <header className="mb-6 flex flex-wrap items-start justify-between gap-4">
       <div>
-        <h1 className="text-xl font-extrabold text-ink">{titulo}</h1>
+        <h1 className="text-xl font-extrabold text-system-900">{titulo}</h1>
+        {descripcion ? <p className="mt-1 text-[13px] text-system-600">{descripcion}</p> : null}
         {subtitulo ? (
-          <p className={`mt-1 text-[13px] text-ink-2 ${subtituloMono ? "font-mono" : ""}`}>
+          <p className={`mt-1 text-[13px] ${descripcion ? "text-system-500" : "text-system-600"} ${subtituloMono ? "font-mono" : ""}`}>
             {subtitulo}
           </p>
         ) : null}
@@ -51,28 +58,29 @@ export function Encabezado({
   );
 }
 
+/**
+ * Título de cada sección del panel. Desde el 2026-11-22 (a pedido del PM) es un h2 más marcado: las secciones van en
+ * una sola columna y el título es lo que separa una de otra.
+ */
 export function TituloDeSeccion({ children }: { children: ReactNode }) {
-  return <p className="mb-3 text-[12.5px] font-semibold text-ink">{children}</p>;
+  return <h2 className="mb-3 text-[15px] font-bold text-system-900">{children}</h2>;
 }
 
-/** Link de retorno, mismo estilo en toda la sección /usuarios. */
-export function Volver({ href, children }: { href: string; children: ReactNode }) {
-  return (
-    <Link href={href} className="mb-5 inline-block text-[13px] text-ink-2 hover:text-accent">
-      ← {children}
-    </Link>
-  );
-}
+/**
+ * Link de retorno, mismo estilo en todo el panel. Desde el 2026-11-23 regresa a la pantalla de donde se llegó (con sus
+ * filtros); `href` y el texto son el destino si no hay de dónde (components/sistema/Volver).
+ */
+export { default as Volver } from "@/components/sistema/Volver";
 
 /* ── aviso ──────────────────────────────────────────────────────────────── */
 
 export type TonoDeAviso = "neutro" | "info" | "aviso" | "riesgo";
 
 const CLASES_AVISO: Record<TonoDeAviso, string> = {
-  neutro: "bg-sunken text-ink-2",
-  info: "border-l-4 border-accent bg-sunken text-ink-2",
-  aviso: "bg-warn-tint text-warn",
-  riesgo: "bg-danger-tint text-danger",
+  neutro: "bg-system-100 text-system-600",
+  info: "border-l-4 border-brand-600 bg-system-100 text-system-600",
+  aviso: "bg-warning-50 text-warning-800",
+  riesgo: "bg-error-50 text-error-700",
 };
 
 export function Aviso({
@@ -121,7 +129,7 @@ export function Reparto({
     <div className="flex flex-col gap-2.5">
       {filas.map((f) => (
         <div className="flex items-center gap-2.5 text-[12.5px]" key={f.etiqueta}>
-          <span className="shrink-0 text-ink-2" style={{ width: anchoEtiqueta }}>
+          <span className="shrink-0 text-system-600" style={{ width: anchoEtiqueta }}>
             {f.etiqueta}
           </span>
           <ProgressBar pct={(f.valor / tope) * 100} tone="ok" />
@@ -145,7 +153,7 @@ export function ListaClaveValor({
   filas: { clave: ReactNode; valor: ReactNode }[];
 }) {
   return (
-    <div className="divide-y divide-line">
+    <div className="divide-y divide-system-200">
       {filas.map((f, i) => (
         <div className="flex items-center justify-between gap-3.5 py-2.5 text-[13.5px]" key={i}>
           <span>{f.clave}</span>
@@ -171,7 +179,7 @@ export function Tarjeta({
   return (
     <div
       className={`rounded-lg border p-4 ${
-        tenue ? "border-line bg-sunken" : "border-line bg-surface shadow-sm"
+        tenue ? "border-system-200 bg-system-100" : "border-system-200 bg-white shadow-sm"
       } ${className}`}
     >
       {children}
@@ -192,10 +200,13 @@ export function iniciales(nombre: string): string {
 export function Identidad({
   nombre,
   detalle,
+  descripcion,
   riesgo = false,
 }: {
   nombre: string;
   detalle: string;
+  /** Qué se ve en la pantalla (2026-11-25, a pedido del usuario), debajo del correo o del rol. */
+  descripcion?: ReactNode;
   /** Avatar en rojo: la cuenta está baneada. */
   riesgo?: boolean;
 }) {
@@ -204,24 +215,25 @@ export function Identidad({
       <span
         aria-hidden="true"
         className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-full text-[15px] font-bold text-white ${
-          riesgo ? "bg-danger" : "bg-accent"
+          riesgo ? "bg-error-700" : "bg-brand-600"
         }`}
       >
         {iniciales(nombre)}
       </span>
       <div>
-        <h1 className="text-base font-extrabold text-ink">{nombre}</h1>
-        <p className="mt-0.5 font-mono text-[13px] text-ink-2">{detalle}</p>
+        <h1 className="text-base font-extrabold text-system-900">{nombre}</h1>
+        <p className="mt-0.5 font-mono text-[13px] text-system-600">{detalle}</p>
+        {descripcion ? <p className="mt-1 text-[13px] text-system-600">{descripcion}</p> : null}
       </div>
     </div>
   );
 }
 
-/* ── medidor de strikes ─────────────────────────────────────────────────── */
+/* ── medidor de avisos (strikes) ────────────────────────────────────────── */
 
 export function MedidorDeStrikes({
   acumulados,
-  limite = 3,
+  limite = 4,
 }: {
   acumulados: number;
   limite?: number;
@@ -231,14 +243,14 @@ export function MedidorDeStrikes({
   return (
     <div
       role="img"
-      aria-label={`${acumulados} de ${limite} strikes acumulados`}
+      aria-label={`${acumulados} de ${limite} avisos`}
       className="mb-2 flex items-center gap-1.5"
     >
       {Array.from({ length: limite }, (_, i) => (
         <span
           key={i}
           className={`h-2.5 w-2.5 rounded-full ${
-            i < acumulados ? (critico ? "bg-danger" : "bg-warn") : "bg-line-2"
+            i < acumulados ? (critico ? "bg-error-700" : "bg-warning-500") : "bg-system-300"
           }`}
         />
       ))}
@@ -271,7 +283,7 @@ export function Paginacion({
       aria-label="Paginación"
       className="mt-5 flex flex-wrap items-center justify-between gap-3"
     >
-      <p className="font-mono text-[12.5px] text-ink-3">
+      <p className="font-mono text-[12.5px] text-system-500">
         {formatearNumero(desde)}–{formatearNumero(hasta)} de {formatearNumero(total)}
       </p>
       <div className="flex flex-wrap items-center gap-1.5">
@@ -287,7 +299,7 @@ export function Paginacion({
             <span
               key={p}
               aria-current="page"
-              className="inline-flex items-center justify-center rounded-pill border border-accent bg-accent px-3.5 py-1.5 text-[12.5px] font-bold text-white"
+              className="inline-flex items-center justify-center rounded-pill border border-brand-600 bg-brand-600 px-3.5 py-1.5 text-[12.5px] font-bold text-white"
             >
               {p}
             </span>
@@ -319,7 +331,7 @@ export function PieDePantalla({
   acciones?: ReactNode;
 }) {
   return (
-    <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
+    <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-system-200 pt-4">
       <EnlaceBoton href={volver.href}>← {volver.texto}</EnlaceBoton>
       {acciones ? <div className="flex flex-wrap items-center gap-2">{acciones}</div> : null}
     </div>

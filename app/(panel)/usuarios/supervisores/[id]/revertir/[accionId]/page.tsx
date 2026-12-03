@@ -1,5 +1,5 @@
 // Pantalla /usuarios/supervisores/[id]/revertir/[accionId]: revertir un dictamen.
-// Server Component. Datos: obtenerAccion(). La acción revertirAccion aún NO hace nada (TODO).
+// Server Component. Datos: obtenerAccion(). Revierte con revertirAccion (lib/usuarios/acciones-supervisor.ts).
 
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
@@ -14,18 +14,21 @@ import {
   obtenerActividad,
 } from "@/lib/usuarios/supervisores";
 import FormularioDeReversion from "./formulario";
+import { exigirSesionRoot } from "@/lib/supervision/root";
 
 export const dynamic = "force-dynamic";
 
 type Params = Promise<{ id: string; accionId: string }>;
 
 export async function generateMetadata({ params }: { params: Params }): Promise<Metadata> {
+  await exigirSesionRoot();
   const { id, accionId } = await params;
   const a = await obtenerAccion(id, accionId);
   return { title: a ? describirReversion(a).titulo : "Revertir acción" };
 }
 
 export default async function RevertirAccionPage({ params }: { params: Params }) {
+  await exigirSesionRoot();
   const { id, accionId } = await params;
   const [supervisor, accion] = await Promise.all([
     obtenerActividad(id),
@@ -48,6 +51,20 @@ export default async function RevertirAccionPage({ params }: { params: Params })
     );
   }
 
+  // La campaña cambió desde la decisión (ver puedeRevertirse): ya no hay nada que deshacer.
+  if (!accion.reversible) {
+    return (
+      <div>
+        <Volver href={`/usuarios/supervisores/${id}`}>
+          Volver a la actividad de {supervisor.nombre}
+        </Volver>
+        <Aviso tono="neutro" titulo="Esta decisión ya no se puede revertir">
+          {accion.noReversiblePorque}.
+        </Aviso>
+      </div>
+    );
+  }
+
   const d = describirReversion(accion);
   const et = ETIQUETA_DE_ACCION[accion.tipo];
   const c = accion.contexto;
@@ -59,13 +76,16 @@ export default async function RevertirAccionPage({ params }: { params: Params })
       </Volver>
 
       <header className="mb-6">
-        <h1 className="text-xl font-extrabold text-ink">{d.titulo}</h1>
-        <p className="mt-1 text-[13px] text-ink-2">
+        <h1 className="text-xl font-extrabold text-system-900">{d.titulo}</h1>
+        <p className="mt-1 text-[13px] text-system-600">
+          Lo que decidió este supervisor y qué cambia si reviertes su decisión.
+        </p>
+        <p className="mt-1 text-[13px] text-system-500">
           Decisión de {supervisor.nombre} · {formatearFechaHoraSup(accion.ejecutadaEn)}
         </p>
       </header>
 
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+      <div className="flex flex-col gap-8">
         <div>
           <TituloDeSeccion>La decisión original</TituloDeSeccion>
           <ListaClaveValor
@@ -84,11 +104,11 @@ export default async function RevertirAccionPage({ params }: { params: Params })
           />
 
           <div className="mt-3.5">
-            <span className="mb-1.5 block text-[13px] font-medium text-ink">
+            <span className="mb-1.5 block text-[13px] font-medium text-system-900">
               Motivo que registró el supervisor
             </span>
-            <div className="rounded-lg border border-line bg-sunken p-4">
-              <p className="text-[12.5px] text-ink-2">«{accion.motivo}»</p>
+            <div className="rounded-lg border border-system-200 bg-system-100 p-4">
+              <p className="text-[12.5px] text-system-600">«{accion.motivo}»</p>
             </div>
           </div>
 
@@ -97,12 +117,14 @@ export default async function RevertirAccionPage({ params }: { params: Params })
           </Aviso>
         </div>
 
-        <div>
+        {/* El formulario no ocupa todo el ancho: los campos largos cuestan de leer. */}
+        <div className="max-w-2xl">
           <FormularioDeReversion
             supervisorId={id}
             accionId={accionId}
             supervisor={supervisor.nombre}
             notificable={d.notificable}
+            efecto={d.efecto}
           />
         </div>
       </div>

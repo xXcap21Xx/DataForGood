@@ -21,16 +21,60 @@ export type AccionAuditada =
   | "sancion.restaurar"
   | "supervision.revertir"
   | "supervision.tomar"
+  // El SuperUsuario asignó una campaña en revisión libre a un supervisor (lib/supervision/asignacion.ts, 2026-11-30).
+  | "supervision.asignar"
   | "supervision.dictaminar"
+  // Pausar, reanudar o finalizar una campaña desde la supervisión (lib/supervision/estado-por-supervision.ts).
+  | "supervision.pausar"
+  | "supervision.reanudar"
+  | "supervision.finalizar"
+  // Decidió si los datos de una campaña terminada se publican (lib/supervision/datos-abiertos.ts).
+  | "supervision.publicar_datos"
+  | "supervision.no_publicar_datos"
   | "campana.banear"
+  | "campana.eliminar"
+  // El creador activó (o programó) su campaña aprobada (2026-10-31).
+  | "campana.activar"
+  // El creador pausó su campaña activa (PATCH /api/campanas/[id], 2026-10-24; antes no quedaba registro).
+  | "campana.pausar"
+  // El creador editó su campaña pausada (PATCH /api/campanas/[id]); detalle.campos dice qué cambió.
+  | "campana.editar_pausada"
+  // El creador editó una programada y volvió a revisión (2026-11-10).
+  | "campana.editar_programada"
+  // Aceptó los acuerdos al inscribirse para aportar (lib/campanas/inscripciones.ts).
+  | "campana.inscribirse"
+  // Reportes de campañas y de participantes (lib/reportes/reportes.ts y lib/moderacion/acciones.ts).
+  | "campana.reportar"
+  // Ya no se escribe (2026-11-07: "Reportar a quien aportó" se unió en aporte.reportar); queda por las filas viejas.
+  | "aporte.reportar_participante"
+  | "reporte.descartar"
   | "campana.desbanear"
   | "campana.enlace_regenerar"
   | "revisor.invitar"
   | "revisor.aceptar"
+  // La persona invitada rechaza ser revisora (app/api/notificaciones/[id]/rechazar, 2026-11-11).
+  | "revisor.rechazar"
+  // El creador quita a un revisor o cancela su invitación (lib/campanas/revisores.ts, 2026-10-22).
+  | "revisor.quitar"
+  | "revisor.cancelar_invitacion"
   | "root.acceso"
   | "root.acceso_fallido"
   | "root.token_api"
+  // Cierre de sesión del SuperUsuario desde la barra del panel (DELETE /api/auth/root, 2026-11-22).
+  | "root.salida"
+  // Apelaciones (2026-11-22, lib/apelaciones): la persona apela; el SuperUsuario acepta o rechaza.
+  | "apelacion.enviar"
+  | "apelacion.aceptar"
+  | "apelacion.rechazar"
+  // Tickets de supervisión (2026-11-24, lib/tickets): el supervisor pide; el SuperUsuario aprueba o rechaza.
+  | "ticket.crear"
+  | "ticket.aprobar"
+  | "ticket.rechazar"
   | "usuario.contrasena_cambiar"
+  // "¿Olvidaste tu contraseña?" (lib/usuarios/recuperacion.ts).
+  | "usuario.contrasena_recuperar"
+  // Cuenta de Google que crea su contraseña desde /cuenta (lib/usuarios/recuperacion.ts).
+  | "usuario.contrasena_crear"
   // Baja voluntaria de cuenta (lib/usuarios/baja.ts).
   | "usuario.baja_solicitar"
   | "usuario.baja_cancelar"
@@ -38,12 +82,44 @@ export type AccionAuditada =
   // Aportes sin cuenta y sus sanciones (lib/aportes/sanciones-anonimas.ts).
   | "aporte.anonimo_enviar"
   | "aporte.inapropiado"
+  // "Reportar a supervisión" del revisor (lib/aportes/reporte.ts).
+  | "aporte.reportar"
   | "aporte.archivo_borrar"
   | "campana.anonimos_cambiar"
+  // El creador elige cuántos aportes sin cuenta acepta su campaña (2026-11-13).
+  | "campana.anonimos_limite"
   | "campana.bloquear_dispositivo"
   | "campana.desbloquear_dispositivo"
   | "sancion.dispositivo_bloquear"
-  | "sancion.dispositivo_restaurar";
+  | "sancion.dispositivo_restaurar"
+  // Catálogo de temáticas (lib/tematicas/acciones-tematicas.ts).
+  | "tematica.ocultar"
+  | "tematica.mostrar"
+  | "tematica.aprobar"
+  | "tematica.rechazar"
+  | "tematica.crear"
+  | "tematica.editar"
+  | "tematica.borrar"
+  // Etiquetas: subtemáticas de una temática (lib/etiquetas/acciones-etiquetas.ts, 2026-10-27).
+  | "etiqueta.crear"
+  | "etiqueta.editar"
+  | "etiqueta.borrar"
+  | "etiqueta.ocultar"
+  | "etiqueta.mostrar"
+  | "etiqueta.aprobar"
+  | "etiqueta.rechazar"
+  // Catálogo de especialidades (lib/usuarios/acciones-especialidades.ts).
+  | "especialidad.crear"
+  | "especialidad.editar"
+  | "especialidad.borrar"
+  | "especialidad.tematicas"
+  // Catálogo de organizaciones (lib/usuarios/acciones-organizaciones.ts).
+  | "organizacion.crear"
+  | "organizacion.editar"
+  | "organizacion.borrar"
+  // El SuperUsuario aprueba o rechaza una organización que escribió una persona (2026-11-29).
+  | "organizacion.aprobar"
+  | "organizacion.rechazar";
 
 export async function registrarAuditoria(entrada: {
   actor: ActorDeAuditoria;

@@ -7,12 +7,20 @@
 // (lib/supervision/decision.ts, lib/campaign-date.ts, PATCH/PUT de campañas).
 // Aquí no se autoriza: cada llamador comprueba antes la sesión y el permiso.
 
+import { enviadosPorTipoDesdeFila, limitePorTipoDesdeFila, type EnviadosPorTipo, type LimitePorTipo } from "@/lib/campanas/limite-por-tipo";
+import { cuotaPorTipoDesdeFila, type CuotaPorTipo } from "@/lib/campanas/cuota-por-tipo";
 import { randomInt } from "node:crypto";
 import QRCode from "qrcode";
 import { absoluteUrl } from "@/lib/app-url";
+import { normalizarFormatosDeDocumento, tiposAceptados, type FormatoDeDocumento, type TipoDeArchivo } from "@/lib/aportes/archivo";
 import { normalizeCampaignDate } from "@/lib/campaign-date";
 import { seccionesDesdeFila, type SeccionDeChecklist } from "@/lib/campanas/checklist";
+import { pausaDesdeFila, type PausaDeCampana } from "@/lib/campanas/pausa";
+import type { QueryResultRow } from "pg";
 import { pool } from "@/lib/db";
+import { columnasCalculadas } from "@/lib/campanas/tipos-de-campana";
+import { quienOrganiza } from "@/lib/campanas/organizacion";
+import { textoDelProposito } from "@/lib/campanas/proposito";
 
 /** Ventana durante la cual el enlace sirve; al vencer hay que regenerarlo. */
 export const HORAS_DE_VIGENCIA = 24;
@@ -35,7 +43,13 @@ export type EnlaceDeCampana = {
 };
 
 export type CampanaDelCreador = { id: number; nombre: string; status: string };
-export type CampanaParaCompartir = CampanaDelCreador & { creadorId: number; permiteAnonimos: boolean };
+export type CampanaParaCompartir = CampanaDelCreador & {
+  creadorId: number;
+  permiteAnonimos: boolean;
+  meta: number;
+  /** Porcentaje de la meta que acepta como aportes sin cuenta (2026-11-24); null = el 10%. */
+  porcentajeAnonimos: number | null;
+};
 
 export function urlPublica(token: string): string {
   return absoluteUrl(`/c/${token}`).toString();
@@ -72,7 +86,7 @@ const SELECT_ENLACE = `
 export async function obtenerCampanaParaCompartir(campanaId: string): Promise<CampanaParaCompartir | null> {
   if (!/^\d+$/.test(campanaId)) return null;
   const { rows } = await pool.query(
-    `SELECT id, name, status, creator_id, permite_anonimos FROM campanas WHERE id = $1 LIMIT 1`,
+    `SELECT id, name, status, creator_id, permite_anonimos, goal_contributions, porcentaje_anonimos FROM campanas WHERE id = $1 LIMIT 1`,
     [campanaId]
   );
   if (rows.length === 0) return null;
@@ -81,8 +95,18 @@ export async function obtenerCampanaParaCompartir(campanaId: string): Promise<Ca
     nombre: String(rows[0].name),
     status: String(rows[0].status),
     creadorId: Number(rows[0].creator_id),
-    permiteAnonimos: rows[0].permite_anonimos !== false,
+    permiteAnonimos: rows[0].permite_anonimos === true,
+    meta: Number(rows[0].goal_contributions ?? 0),
+    porcentajeAnonimos: rows[0].porcentaje_anonimos == null ? null : Number(rows[0].porcentaje_anonimos),
   };
+}
+
+/**
+ * Qué porcentaje de la meta acepta la campaña como aportes sin cuenta (2026-11-24; campanas.porcentaje_anonimos).
+ * null vuelve al 10%. Quien llama ya validó el porcentaje con problemaDelPorcentajeElegido (lib/campanas/tope-anonimos.ts).
+ */
+export async function cambiarPorcentajeAnonimos(campanaId: number, porcentaje: number | null): Promise<void> {
+  await pool.query(`UPDATE campanas SET porcentaje_anonimos = $2, updated_at = NOW() WHERE id = $1`, [campanaId, porcentaje]);
 }
 
 /** Interruptor del creador "Permitir aportes sin cuenta" (campanas.permite_anonimos). */
@@ -188,15 +212,39 @@ export type CampanaDelEnlace = {
   organizador: string;
   ciudad: string;
   estado: string;
+  /** Para todo el país (lib/campanas/ubicacion.ts). */
+  todoElPais: boolean;
   status: string;
   meta: number;
-  aportesActuales: number;
+  /** Los que cuentan para la meta (./meta.ts). */
+  aportesAprobados: number;
   cuotaPorPersona: number;
+  /** Límite total de aportes por tipo de dato (2026-10-28, lib/campanas/limite-por-tipo.ts) y lo enviado de cada uno. */
+  limitePorTipo: LimitePorTipo;
+  /** Tope por persona de cada tipo (2026-10-31). */
+  cuotaPorTipo: CuotaPorTipo;
+  enviadosPorTipo: EnviadosPorTipo;
   fechaFin: string | null;
   /** Checklists que el participante puede marcar (el formulario anónimo los muestra). */
   secciones: SeccionDeChecklist[];
   /** Interruptor del creador: si es false, /c/[token] no acepta aportes sin cuenta. */
   permiteAnonimos: boolean;
+  /** Porcentaje de la meta que acepta como aportes sin cuenta (2026-11-24); null = el 10%. */
+  porcentajeAnonimos: number | null;
+  /** Tipos de archivo que acepta (campana_tipos; lib/aportes/archivo.ts). */
+  tiposDeArchivo: TipoDeArchivo[];
+  /** Formatos de "Archivo" que acepta (2026-10-28); [] = todos. */
+  formatosDeDocumento: FormatoDeDocumento[];
+  /** Quién la pausó y por qué, o null si no está pausada. */
+  pausa: PausaDeCampana | null;
+  /** Para qué se usarán los datos (2026-10-27), como se lee; null si no tiene. */
+  proposito: string | null;
+  /**
+   * Ruta de la vista previa del banner sin BASE_PATH (/api/campanas/<id>/banner/vista-previa?v=<versión>) (2026-11-13: va
+   * como og:image de /c/[token] para que las redes lo muestren al compartir). El banner es público en activas.
+   * Desde el 2026-11-21 siempre hay: sin banner propio, la ruta entrega la imagen predeterminada de su temática.
+   */
+  banner: string | null;
 };
 
 export type ResultadoDeToken =
@@ -208,9 +256,7 @@ export async function buscarEnlacePorToken(token: string): Promise<ResultadoDeTo
   if (!FORMATO_DE_TOKEN.test(token)) return { tipo: "inexistente" };
   const { rows } = await pool.query(
     `SELECT e.*, (SELECT COUNT(*) FROM aportes a WHERE a.enlace_id = e.id)::int AS aportes_recibidos,
-            c.name, c.description, c.tematica, c.tag, c.organizer, c.creator_name, c.location_city, c.location_state,
-            c.status, c.goal_contributions, c.current_contributions, c.quota_per_user, c.end_date,
-            c.checklist_secciones, c.checklist_opciones, c.collection_mode, c.permite_anonimos
+            ${columnasDeLaCampana()}
      FROM campana_enlaces e
      JOIN campanas c ON c.id = e.campana_id
      WHERE e.token = $1
@@ -221,26 +267,75 @@ export async function buscarEnlacePorToken(token: string): Promise<ResultadoDeTo
 
   const row = rows[0];
   const enlace = mapEnlace(row);
-  const campana: CampanaDelEnlace = {
-    id: enlace.campanaId,
-    nombre: String(row.name ?? ""),
-    descripcion: String(row.description ?? ""),
-    tematica: String(row.tematica || row.tag || ""),
-    organizador: String(row.organizer || row.creator_name || ""),
-    ciudad: String(row.location_city ?? ""),
-    estado: String(row.location_state ?? ""),
-    status: String(row.status ?? ""),
-    meta: Number(row.goal_contributions ?? 0),
-    aportesActuales: Number(row.current_contributions ?? 0),
-    cuotaPorPersona: Number(row.quota_per_user ?? 0),
-    fechaFin: normalizeCampaignDate(row.end_date),
-    secciones: seccionesDesdeFila(row),
-    permiteAnonimos: row.permite_anonimos !== false,
-  };
+  const campana = campanaDesdeFila(row, enlace.campanaId);
 
   if (enlace.revocadoEn) return { tipo: "revocado", enlace, campana };
   if (!estaVigente(enlace)) return { tipo: "caducado", enlace, campana };
   return { tipo: "valido", enlace, campana };
+}
+
+/**
+ * La campaña para aportar sin cuenta desde su ficha (/participa/[id], 2026-11-11, a pedido del usuario),
+ * sin pasar por el enlace del creador: no cuenta visitas ni renueva el enlace, que queda solo para lo que
+ * el creador comparte. Solo las que se ven en público (activa, pausada o finalizada); las demás dan null,
+ * igual que una que no existe.
+ */
+export async function buscarCampanaParaAportarSinCuenta(campanaId: number): Promise<CampanaDelEnlace | null> {
+  if (!Number.isSafeInteger(campanaId) || campanaId <= 0) return null;
+  const { rows } = await pool.query(
+    `SELECT ${columnasDeLaCampana()}
+     FROM campanas c
+     WHERE c.id = $1 AND c.status IN ('activa', 'pausada', 'finalizada')
+     LIMIT 1`,
+    [campanaId]
+  );
+  return rows.length ? campanaDesdeFila(rows[0], campanaId) : null;
+}
+
+/** Columnas de la campaña (alias c) que leen /c/[token] y /participa/[id]. */
+function columnasDeLaCampana(): string {
+  return `c.name, c.description, c.tematica, c.tag, c.organizer, c.creator_name, c.location_city, c.location_state, c.todo_el_pais,
+            c.status, c.goal_contributions, c.quota_per_user, c.end_date,
+            c.collection_mode, c.permite_anonimos, c.porcentaje_anonimos,
+            c.pausa_por, c.pausa_motivo, c.pausada_en, c.proposito, c.proposito_otro, c.banner_path, c.updated_at,
+            ${columnasCalculadas("c")}`;
+}
+
+function campanaDesdeFila(row: QueryResultRow, campanaId: number): CampanaDelEnlace {
+  return {
+    id: campanaId,
+    nombre: String(row.name ?? ""),
+    descripcion: String(row.description ?? ""),
+    tematica: String(row.tematica || row.tag || ""),
+    organizador: quienOrganiza({ organizer: row.organizer as string | null, creatorName: row.creator_name as string | null }),
+    ciudad: String(row.location_city ?? ""),
+    estado: String(row.location_state ?? ""),
+    todoElPais: row.todo_el_pais === true,
+    status: String(row.status ?? ""),
+    meta: Number(row.goal_contributions ?? 0),
+    aportesAprobados: Number(row.approved_contributions ?? 0),
+    cuotaPorPersona: Number(row.quota_per_user ?? 0),
+    limitePorTipo: limitePorTipoDesdeFila(row),
+    cuotaPorTipo: cuotaPorTipoDesdeFila(row),
+    enviadosPorTipo: enviadosPorTipoDesdeFila(row),
+    fechaFin: normalizeCampaignDate(row.end_date),
+    secciones: seccionesDesdeFila(row),
+    permiteAnonimos: row.permite_anonimos === true,
+    porcentajeAnonimos: row.porcentaje_anonimos == null ? null : Number(row.porcentaje_anonimos),
+    tiposDeArchivo: tiposAceptados(row.data_types),
+    formatosDeDocumento: normalizarFormatosDeDocumento(row.formatos_de_documento),
+    pausa: pausaDesdeFila(row),
+    proposito: textoDelProposito(row.proposito, row.proposito_otro),
+    // Siempre: sin banner propio, la ruta entrega la imagen predeterminada de su temática (2026-11-21).
+    banner: rutaDelBanner(campanaId, row.updated_at),
+  };
+}
+
+/** /api/campanas/<id>/banner/vista-previa (JPEG ligero de 1200 × 630) con la versión, para que las redes no usen una copia vieja. */
+function rutaDelBanner(campanaId: number, cambio: unknown): string {
+  const fecha = cambio instanceof Date ? cambio : cambio ? new Date(String(cambio)) : null;
+  const version = fecha && !Number.isNaN(fecha.getTime()) ? `?v=${fecha.getTime()}` : "";
+  return `/api/campanas/${campanaId}/banner/vista-previa${version}`;
 }
 
 /**

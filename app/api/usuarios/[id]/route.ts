@@ -3,9 +3,16 @@
 
 import { NextResponse } from "next/server";
 import { pool } from "@/lib/db";
+import { columnaDeRoles } from "@/lib/usuarios/tabla-roles";
 import { destroySession, getSessionUser } from "@/lib/session";
 import { hasRootSession } from "@/lib/rootSession";
-import { errorDeLargo, interesesValidos } from "@/lib/usuarios/perfil";
+import { errorDeLargo } from "@/lib/usuarios/perfil";
+import { crearPropuestas, resolverIntereses, revisarPropuestas } from "@/lib/tematicas/catalogo";
+import { etiquetasDelUsuario, guardarEtiquetasDelUsuario, recortarEtiquetasDelUsuario, validarEtiquetasNuevas } from "@/lib/etiquetas/catalogo";
+import { MAXIMO_DE_ETIQUETAS_EN_PERFIL, type EtiquetaNueva } from "@/lib/etiquetas/reglas";
+import { resolverEspecialidad } from "@/lib/usuarios/especialidades";
+import { resolverOrganizacion } from "@/lib/usuarios/organizaciones";
+import { claveDeTematica, LARGO_MAXIMO_DEL_TEXTO } from "@/lib/tematicas/analizar";
 import { comprobarContrasenaActual } from "@/lib/usuarios/contrasena-actual";
 import { solicitarBaja } from "@/lib/usuarios/baja";
 import { esDestinoDeAportes, PALABRA_DE_CONFIRMACION } from "@/lib/usuarios/baja-opciones";
@@ -48,8 +55,10 @@ export async function GET(
         state,
         city,
         specialty,
+        organizacion,
         intereses,
-        role,
+        intereses_texto,
+        ${columnaDeRoles()},
         xp_total,
         level,
         streak_days,
@@ -124,11 +133,79 @@ export async function PATCH(
     // "no toques este campo".
     const state = body.state !== undefined ? String(body.state).trim() || null : undefined;
     const city = body.city !== undefined ? String(body.city).trim() || null : undefined;
-    const specialty = body.specialty !== undefined ? String(body.specialty).trim() || null : undefined;
-    // Solo intereses de la lista oficial (antes se guardaba cualquier arreglo, sin tope).
-    const intereses = Array.isArray(body.intereses) ? JSON.stringify(interesesValidos(body.intereses)) : null;
+    let specialty = body.specialty !== undefined ? String(body.specialty).trim() || null : undefined;
     const errorLargo = errorDeLargo({ nombre, apellidos, state, city, specialty });
     if (errorLargo) return NextResponse.json({ error: errorLargo }, { status: 400 });
+    // Especialidad del catálogo (lib/usuarios/especialidades.ts, 2026-10-26): una nueva se da de
+    // alta y se ofrece a todos. La que ya tenía guardada no se vuelve a validar (pudo escribirse
+    // antes de estas reglas).
+    if (specialty && specialty !== sessionUser.specialty) {
+      const resuelta = await resolverEspecialidad(specialty, sessionUser.id);
+      if (!resuelta.ok) return NextResponse.json({ error: resuelta.error }, { status: 400 });
+      specialty = resuelta.especialidad;
+    }
+    // Organización a la que pertenece (lib/usuarios/organizaciones.ts, 2026-10-26): opcional, una;
+    // "" la borra; una nueva entra al catálogo. Igual que la especialidad, la guardada no se revalida.
+    let organizacion = body.organizacion !== undefined ? String(body.organizacion ?? "").trim() || null : undefined;
+    if (organizacion && organizacion !== sessionUser.organizacion) {
+      const resuelta = await resolverOrganizacion(organizacion, sessionUser.id);
+      if (!resuelta.ok) return NextResponse.json({ error: resuelta.error }, { status: 400 });
+      organizacion = resuelta.valor;
+    }
+
+    // Texto libre de gustos (de ahí salen los intereses, lib/tematicas/analizar.ts). "" lo borra.
+    const interesesTexto =
+      body.interesesTexto !== undefined ? String(body.interesesTexto ?? "").trim() || null : undefined;
+    if (interesesTexto && interesesTexto.length > LARGO_MAXIMO_DEL_TEXTO) {
+      return NextResponse.json(
+        { error: `El texto de intereses no puede pasar de ${LARGO_MAXIMO_DEL_TEXTO} caracteres` },
+        { status: 400 }
+      );
+    }
+    // Temáticas que la persona propone porque no las encontró (2026-10-29): nombres que quedan
+    // pendientes hasta que el SuperUsuario los revisa. Se revisan aquí y se crean justo antes de
+    // resolver los intereses, cuando ya pasó todo lo demás.
+    let tematicasPropuestas: { nombres: string[]; porCrear: string[] } = { nombres: [], porCrear: [] };
+    if ("tematicasNuevas" in body) {
+      const revisadas = await revisarPropuestas(body.tematicasNuevas, Number(sessionUser.id));
+      if (!revisadas.ok) return NextResponse.json({ error: revisadas.error }, { status: 400 });
+      tematicasPropuestas = revisadas;
+      // La que se parece a una existente se cambia por esa (2026-11-11), en los intereses y en las
+      // subtemáticas propuestas para ella.
+      if (revisadas.asignadas.length > 0) {
+        const porClave = new Map(revisadas.asignadas.map((a) => [claveDeTematica(a.propuesta), a.tematica]));
+        const asignada = (nombre: unknown) => porClave.get(claveDeTematica(String(nombre ?? ""))) ?? nombre;
+        if (Array.isArray(body.intereses)) body.intereses = body.intereses.map(asignada);
+        if (Array.isArray(body.etiquetasNuevas)) {
+          body.etiquetasNuevas = body.etiquetasNuevas.map((e: unknown) =>
+            e && typeof e === "object" ? { ...e, tematica: asignada((e as { tematica?: unknown }).tematica) } : e,
+          );
+        }
+      }
+    }
+    // Subtemáticas (etiquetas, 2026-10-27): ids, de las temáticas que queden en sus intereses.
+    if ("etiquetas" in body && (!Array.isArray(body.etiquetas) || body.etiquetas.length > MAXIMO_DE_ETIQUETAS_EN_PERFIL)) {
+      return NextResponse.json({ error: `Puedes marcar hasta ${MAXIMO_DE_ETIQUETAS_EN_PERFIL} subtemáticas` }, { status: 400 });
+    }
+    // Etiquetas que la persona propone porque no las encontró (2026-10-28): [{ tematica, nombre }], quedan
+    // pendientes hasta que el SuperUsuario las revisa. Se validan antes de guardar nada.
+    let etiquetasNuevas: EtiquetaNueva[] = [];
+    if ("etiquetasNuevas" in body) {
+      const validadas = await validarEtiquetasNuevas(body.etiquetasNuevas);
+      if (!validadas.ok) return NextResponse.json({ error: validadas.error }, { status: 400 });
+      etiquetasNuevas = validadas.nuevas;
+    }
+
+    // Intereses del catálogo de temáticas (lib/tematicas/catalogo.ts): desde el 2026-10-20 solo
+    // las que existen (400 si no). Una oculta o pendiente solo se conserva si ya la tenía o si la
+    // propone ahora (2026-10-29: las propuestas se dan de alta aquí).
+    let intereses: string | null = null;
+    if (Array.isArray(body.intereses)) {
+      await crearPropuestas(tematicasPropuestas.porCrear, Number(sessionUser.id));
+      const resueltos = await resolverIntereses(body.intereses, [...(sessionUser.intereses ?? []), ...tematicasPropuestas.nombres]);
+      if (!resueltos.ok) return NextResponse.json({ error: resueltos.error }, { status: 400 });
+      intereses = JSON.stringify(resueltos.intereses);
+    }
 
     const result = await pool.query(
       `UPDATE usuarios
@@ -138,9 +215,11 @@ export async function PATCH(
            city = CASE WHEN $6::boolean THEN $7 ELSE city END,
            specialty = CASE WHEN $8::boolean THEN $9 ELSE specialty END,
            intereses = COALESCE($10::jsonb, intereses),
+           intereses_texto = CASE WHEN $11::boolean THEN $12 ELSE intereses_texto END,
+           organizacion = CASE WHEN $13::boolean THEN $14 ELSE organizacion END,
            updated_at = NOW()
        WHERE id = $1
-       RETURNING id, nombre, apellidos, email, state, city, specialty, intereses, role, xp_total, level, streak_days`,
+       RETURNING id, nombre, apellidos, email, state, city, specialty, organizacion, intereses, intereses_texto, ${columnaDeRoles()}, xp_total, level, streak_days`,
       [
         Number(rawId),
         nombre,
@@ -152,6 +231,10 @@ export async function PATCH(
         specialty !== undefined,
         specialty ?? null,
         intereses,
+        interesesTexto !== undefined,
+        interesesTexto ?? null,
+        organizacion !== undefined,
+        organizacion ?? null,
       ]
     );
 
@@ -162,7 +245,30 @@ export async function PATCH(
       );
     }
 
-    return NextResponse.json({ data: result.rows[0] }, { status: 200 });
+    // Sus campañas guardan una copia del nombre (creator_name, la de POST /api/campanas) que se
+    // muestra como quien organiza si no puso organización (2026-10-22): se mantiene al día.
+    if (nombre !== null || apellidos !== null) {
+      const fila = result.rows[0];
+      await pool.query(`UPDATE campanas SET creator_name = $2 WHERE creator_id = $1 AND creator_name IS DISTINCT FROM $2`, [
+        Number(rawId),
+        `${fila.nombre} ${fila.apellidos}`.trim(),
+      ]);
+    }
+
+    const interesesFinales: string[] = Array.isArray(result.rows[0].intereses) ? result.rows[0].intereses : [];
+    if ("etiquetas" in body || etiquetasNuevas.length > 0) {
+      const guardadas = await guardarEtiquetasDelUsuario(
+        Number(rawId),
+        "etiquetas" in body ? body.etiquetas : await etiquetasDelUsuario(Number(rawId)),
+        interesesFinales,
+        etiquetasNuevas,
+      );
+      if (!guardadas.ok) return NextResponse.json({ error: guardadas.error }, { status: 400 });
+    } else if (intereses !== null) {
+      await recortarEtiquetasDelUsuario(Number(rawId), interesesFinales);
+    }
+
+    return NextResponse.json({ data: { ...result.rows[0], etiquetas: await etiquetasDelUsuario(Number(rawId)) } }, { status: 200 });
   } catch (error) {
     console.error(error);
     return NextResponse.json(
@@ -175,7 +281,7 @@ export async function PATCH(
 // DELETE: pide la baja de la propia cuenta (SCR-WEB-31). Body:
 // { destino: "eliminar" | "anonimizar" | "autoria", confirmacion: "ELIMINAR", contrasena }.
 // `contrasena` solo se exige si la cuenta tiene una (las de Google no); un error cuenta
-// para el bloqueo del login. La cuenta entra en un plazo de gracia de 30 días: se cierran
+// para el bloqueo del login. La cuenta entra en un plazo de gracia (MINUTOS_DE_GRACIA: 30 días desde el 2026-11-13): se cierran
 // todas sus sesiones y volver a iniciar sesión cancela la baja (lib/usuarios/baja.ts).
 export async function DELETE(
   request: Request,

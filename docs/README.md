@@ -9,6 +9,7 @@ Documentación del código de DataForGood para quien llega nuevo al proyecto. El
 | [datos.md](datos.md) | Tablas de PostgreSQL, estados de campañas y aportes, archivos en MinIO |
 | [permisos.md](permisos.md) | Sesiones, roles, guardias, sanciones y bitácora |
 | [lib.md](lib.md) | Mapa de los módulos de `lib/`: qué hace cada archivo y qué exporta |
+| [flujo-pruebas-integral.md](flujo-pruebas-integral.md) | Recorrido manual completo del sistema, de la preparación al cierre de QA |
 
 Otras referencias del repo:
 
@@ -33,7 +34,7 @@ DataForGood conecta organizaciones con personas que aportan información en camp
 | Capa | Tecnología |
 | --- | --- |
 | Framework | **Next.js 16.3** (App Router) + React 19 + TypeScript. Sin servidor personalizado: `next start` lo atiende todo |
-| Estilos | Tailwind CSS v4, tokens de diseño en `app/globals.css` |
+| Estilos | Tailwind CSS v4, escalas de color (system, brand, success, warning, error) en `app/globals.css` |
 | API | Route handlers (`app/api/**/route.ts`) para la zona de usuario; server actions (`"use server"`) para el panel del SuperUsuario |
 | Base de datos | PostgreSQL 16 con el paquete `pg` y **SQL a mano**. No hay ORM ni migraciones versionadas: el esquema vive en `lib/db-schema.ts` |
 | Archivos | MinIO (compatible con S3) con el SDK `minio` |
@@ -55,6 +56,8 @@ docker compose logs -f app
 ```
 
 La app queda en `http://localhost:3000/dataforgood` (el prefijo `/dataforgood` es el `BASE_PATH`, ver § 6).
+
+**Instalación nueva con datos (producción):** pon el respaldo de la base en `despliegue/dataforgood.dump` (`pg_dump -Fc --no-owner --no-privileges`) y el del bucket en `despliegue/bucket-aportes.tar.gz`, junto a `docker-compose.yml`, y corre solo `docker compose up -d`. Si la base no tiene ninguna tabla, los servicios `restaurar-bd` y `restaurar-bucket` cargan los dos antes de que arranque la app. Si la base ya tiene tablas, no tocan nada. Los nombres y la carpeta se cambian con `RESPALDO_BD`, `RESPALDO_BUCKET` y `RESPALDOS_DIR` en `.env`.
 
 ### Opción B: `next dev` con Postgres y MinIO en Docker
 
@@ -92,7 +95,7 @@ DataForGood/
 ├── next.config.ts          # basePath, output standalone
 ├── app/                    # RUTAS (cada carpeta con page.tsx es una URL)
 │   ├── layout.tsx          # layout raíz: fuentes, <html>
-│   ├── globals.css         # tokens de diseño (colores, radios, tipografía)
+│   ├── globals.css         # escalas de color, radios y tipografía
 │   ├── page.tsx            # landing pública "/"
 │   ├── explorar/ datos/ contacto/ privacidad/ sobre-nosotros/   # públicas
 │   ├── cuenta-bloqueada/   # lo único que ve una cuenta sancionada
@@ -172,7 +175,7 @@ return <BotonesDeRol usuario={usuario} />;          // botones-de-rol.tsx (clien
 await asignarRol(id, "supervisor");                // lib/usuarios/acciones-usuarios.ts ("use server")
 ```
 
-**3. Páginas públicas y algunas de supervisión/revisión: Server Component con SQL o `lib/`.** Por ejemplo, `/explorar`, `/datos` y `/supervision/[id]/usuarios`. La landing `/` usa `revalidate = 300`, así que se prerenderiza en el build sin base de datos: sus consultas van en `try/catch`.
+**3. Páginas públicas y algunas de supervisión/revisión: Server Component con SQL o `lib/`.** Por ejemplo, `/explorar`, `/datos` y `/supervision/[id]/usuarios`. Desde el 2026-10-31 las públicas se arman en cada visita (`force-dynamic`) y se actualizan en vivo con `ActualizacionEnVivo`; las consultas de la landing siguen en `try/catch`.
 
 Para una **pantalla nueva**, se prefiere el patrón 2: Server Component que lee de `lib/`, con un componente cliente aparte para la interacción.
 
@@ -186,7 +189,7 @@ Para una **pantalla nueva**, se prefiere el patrón 2: Server Component que lee 
 6. **`types/index.ts` es el contrato** entre la API y la zona de usuario: campos en camelCase inglés, estados en español. Los handlers convierten filas snake_case con funciones `mapX(row)`.
 7. **`basePath`.** En producción la app vive en `/dataforgood`. `<Link>`, `router.push`, `redirect()` y `revalidatePath` lo agregan solos. **`fetch`, `<img src>`, `<a href>` y `window.location` no**: antepón `BASE_PATH` de `lib/base-path.ts`. Para URLs absolutas (correos, redirecciones de OAuth) usa `absoluteUrl()` de `lib/app-url.ts`.
 8. **Un componente cliente no puede importar nada que importe `pg`.** Por eso hay archivos "de opciones" sin imports de servidor (`lib/campanas/sistema-opciones.ts`, `lib/usuarios/rol-asignable.ts`, `lib/campanas/checklist.ts`).
-9. **Reutiliza componentes y tokens.** `components/ui/*` en la zona de usuario, `components/sistema/*` en el panel. Colores con tokens (`bg-surface`, `text-ink-2`, `border-line`...), no hex sueltos. Para un enlace con forma de botón usa `ButtonLink`, no un `<Link>` envolviendo un `<Button>`.
+9. **Reutiliza componentes y las familias de color.** `components/ui/*` en la zona de usuario, `components/sistema/*` en el panel. Colores con familia y escalón (`bg-white`, `text-system-600`, `border-system-200`...), no hex sueltos. Para un enlace con forma de botón usa `ButtonLink`, no un `<Link>` envolviendo un `<Button>`.
 10. **Mobile-first.** Las pantallas de `(dashboard)` tienen clases `max-md:` para móvil; consérvalas al editar.
 11. **Ubicación solo textual** (estado, ciudad). No se usa GPS.
 12. **Nombres en español** para código nuevo (`obtenerUsuario`, `exigirSesionRoot`). Hay código viejo en inglés (`getSessionUser`, `mapCampaign`); no lo renombres de paso.
@@ -209,15 +212,13 @@ Están anotados para que no te sorprendan. No los "arregles de paso": cada uno e
 
 | Problema | Dónde |
 | --- | --- |
-| **Páginas del panel protegidas solo por el layout.** `/sistema` y `/usuarios/**` no vuelven a comprobar la sesión raíz (ni la página ni sus funciones de `lib/`). Las server actions que escriben sí verifican | `app/(panel)/sistema/page.tsx`, `app/(panel)/usuarios/**`, `lib/usuarios/{directorio,dashboard,supervisores}.ts`, `lib/sistema/metricas.ts` |
-| **`revertirAccion` no hace nada** todavía (tiene la guardia, pero la lógica es un `TODO`) | `lib/usuarios/acciones-supervisor.ts` |
-| Recuperar contraseña: **no existe** | — |
-| **Tope de aportes anónimos por IP en memoria:** se reinicia con cada despliegue y no se comparte entre instancias. En local, sin proxy delante, todas las peticiones caen en la misma "IP" (`desconocida`) y comparten el tope de 20 por hora | `lib/campanas/aportes-anonimos.ts` |
-| **El tope y la espera por IP confían en `X-Forwarded-For`.** Detrás del proxy es correcto; si el puerto de la app queda abierto a Internet, alguien puede inventar su IP. La cuota por dispositivo sí aplica. Se resuelve en el despliegue, no en el código | `lib/ip.ts`, `docker-compose.yml` |
+| **Topes por IP en memoria** (aportes anónimos, y desde el 2026-11-20 las rutas de cuenta y el bloqueo del login por correo): se reinician con cada despliegue y no se comparten entre instancias. **Aceptado a propósito** (decisión del usuario, 2026-11-20): llevarlos a Postgres obligaría a guardar la IP o su huella, y la IP de quien no tiene cuenta no se guarda (2026-10-01). En local, sin proxy delante, todas las peticiones caen en la misma "IP" (`desconocida`) y comparten cada tope | `lib/campanas/aportes-anonimos.ts`, `lib/limite-por-ip.ts` |
+| **El tope y la espera por IP confían en `X-Forwarded-For`.** Detrás del proxy es correcto; si alguien llegara directo al puerto de la app podría inventar su IP. Cerrado: desde el 2026-11-20 `docker-compose.yml` publica la app solo en `127.0.0.1` (`APP_HOST`; el proxy del CICESE corre en el mismo servidor, confirmado por el usuario), así que de fuera solo se llega por el proxy. Si el proxy se mueve a otra máquina o a un contenedor, ajustar `APP_HOST` (nunca `0.0.0.0`) y que el firewall acepte el puerto solo desde el proxy | `lib/ip.ts`, `docker-compose.yml` |
 | **Fotos anteriores al 2026-10-01 en el servidor:** pueden conservar su EXIF (GPS incluido) hasta correr `scripts/limpiar-metadatos.mjs --aplicar` (comando en su cabecera) | MinIO |
-| **Sin CSP global:** hay X-Frame-Options, nosniff, Referrer-Policy y Permissions-Policy (`next.config.ts`), pero una Content-Security-Policy completa necesita probar Google OAuth y las fuentes | `next.config.ts` |
+| **La CSP permite estilos en línea** (`'unsafe-inline'` en `style-src`; los scripts sí van con nonce desde el 2026-11-20): React escribe atributos `style` y la vista previa de documentos trae los suyos. Cada bloqueo de la CSP queda en el log como "CSP bloqueó ..." | `lib/csp.ts` |
 | **Un usuario sancionado puede aportar como anónimo** desde un enlace (al no tener sesión válida ve el formulario anónimo), igual que cualquiera que cierre sesión. No hay forma de ligar el dispositivo a la cuenta | `app/c/[token]/page.tsx` |
-| Solo se aceptan fotos JPG/PNG de hasta 10 MB | `app/api/aportes/route.ts` |
-| El build falla a veces descargando Google Fonts; reintentar. La solución es `next/font/local` | `app/layout.tsx` |
+| **Video y audio se guardan con sus metadatos** (pueden llevar la ubicación de donde se grabaron): limpiarlos exige ffmpeg en la imagen. La pantalla de aportar lo avisa. Tampoco se limpian las imágenes incrustadas en un .docx o .pdf | `lib/aportes/limpiar-archivo.ts` |
+| **Archivos de hasta 50 MB pasan por la memoria del servidor** (`request.formData()` y la limpieza los cargan completos). Para archivos más grandes conviene subir directo a MinIO con POST firmado. El proxy del servidor también debe aceptar cuerpos de ~51 MB | `lib/aportes/comun.ts`, `next.config.ts` |
 | La imagen de MinIO ya no se puede descargar de internet; solo sirve la que está en caché | `docker-compose.yml` |
 | Sin respaldos de Postgres ni MinIO, y sin `/api/health` | — |
+| **4 avisos de `npm audit` en dependencias de `minio` aceptados a propósito** (2026-11-20): `query-string`/`decode-uri-component` (minio solo usa `stringify`; la falla es al decodificar) y `stream-json` (solo para escuchar notificaciones del bucket, que la app no usa). Forzar versiones nuevas rompe minio. Los de `archiver` se quitaron con `overrides` (`readdir-glob` ^4.0.0). Revisar al salir otra versión de minio | `package.json` |

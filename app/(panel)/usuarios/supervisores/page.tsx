@@ -1,20 +1,25 @@
 // Pantalla /usuarios/supervisores: lista de supervisores y resumen de su actividad.
-// Server Component. Datos: lib/usuarios/supervisores.ts. Búsqueda en buscador.tsx.
+// Server Component. Datos: lib/usuarios/supervisores.ts. Búsqueda (?q=, nombre o correo) con FiltrosEnLaUrl bajo las
+// cifras, a todo el ancho como el resto del panel (2026-11-29; antes buscador.tsx, de 200 px junto al título).
+// Desde el 2026-11-29 tiene pestañas Supervisores · Dictámenes (/usuarios/supervisores/dictamenes).
 
 import type { Metadata } from "next";
-import { Suspense } from "react";
 
+import FiltrosEnLaUrl from "@/components/sistema/FiltrosEnLaUrl";
+import PestanasDeUsuarios from "@/components/sistema/PestanasDeUsuarios";
 import Subtabs from "@/components/sistema/subtabs";
+import { PESTANAS_SUPERVISORES } from "@/lib/usuarios/dashboard";
 import { Encabezado, EnlaceBoton, formatearNumero } from "@/components/sistema/ui";
 import MetricCard from "@/components/sistema/MetricCard";
-import { PESTANAS_USUARIOS } from "@/lib/usuarios/dashboard";
+import { ListaDeRenglones, Renglon } from "@/components/sistema/Renglones";
+import Tag from "@/components/sistema/Tag";
 import {
   formatearFechaHoraSup,
   formatearFechaSup,
   listarSupervisores,
   obtenerResumenDeSupervisores,
 } from "@/lib/usuarios/supervisores";
-import BuscadorDeSupervisores from "./buscador";
+import { exigirSesionRoot } from "@/lib/supervision/root";
 
 export const metadata: Metadata = { title: "Supervisores" };
 export const dynamic = "force-dynamic";
@@ -24,6 +29,7 @@ export default async function SupervisoresPage({
 }: {
   searchParams: Promise<{ q?: string }>;
 }) {
+  await exigirSesionRoot();
   const { q } = await searchParams;
   const [resumen, supervisores] = await Promise.all([
     obtenerResumenDeSupervisores(),
@@ -32,65 +38,68 @@ export default async function SupervisoresPage({
 
   return (
     <div>
-      <Subtabs
-        pestanas={PESTANAS_USUARIOS}
-        etiquetaAria="Secciones de usuarios"
-        volverAlMenuEnMovil
-      />
+      <PestanasDeUsuarios />
+      <Subtabs pestanas={PESTANAS_SUPERVISORES} etiquetaAria="Secciones de supervisores" />
 
       <Encabezado
         titulo="Supervisores"
+        descripcion="Las personas con el rol de Supervisor y lo que han hecho: campañas que dictaminaron, reportes y sanciones."
         subtitulo={`${resumen.conRolActivo} con el rol activo · ${resumen.accionesEjecutadas} acciones en los últimos 30 días`}
-        acciones={
-          <Suspense fallback={null}>
-            <BuscadorDeSupervisores q={q ?? ""} />
-          </Suspense>
-        }
       />
 
-      <div className="mb-6 grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
-        <MetricCard label="Con rol activo" value={formatearNumero(resumen.conRolActivo)} />
-        <MetricCard label="Campañas a su cargo" value={formatearNumero(resumen.campanasACargo)} />
-        <MetricCard label="Acciones ejecutadas" value={formatearNumero(resumen.accionesEjecutadas)} />
-        <MetricCard label="Acciones revertidas" value={formatearNumero(resumen.accionesRevertidas)} />
+      <div className="mb-6 grid grid-cols-2 gap-3.5 lg:grid-cols-4">
+        <div className="max-md:text-center">
+          <MetricCard label="Con rol activo" value={formatearNumero(resumen.conRolActivo)} />
+        </div>
+        <div className="max-md:text-center">
+          <MetricCard label="Campañas a su cargo" value={formatearNumero(resumen.campanasACargo)} />
+        </div>
+        <div className="max-md:text-center">
+          <MetricCard label="Acciones ejecutadas" value={formatearNumero(resumen.accionesEjecutadas)} />
+        </div>
+        <div className="max-md:text-center">
+          <MetricCard label="Acciones revertidas" value={formatearNumero(resumen.accionesRevertidas)} />
+        </div>
       </div>
 
+      <FiltrosEnLaUrl busqueda={{ etiqueta: "Buscar supervisor", placeholder: "Buscar supervisor por nombre o correo" }} />
+
       {supervisores.length === 0 ? (
-        <p className="py-7 text-[13px] text-ink-2">Ningún supervisor coincide con la búsqueda.</p>
+        <p className="py-7 text-[13px] text-system-600">Ningún supervisor coincide con la búsqueda.</p>
       ) : (
         <>
           <div className="space-y-3 md:hidden">
             {supervisores.map((s) => (
-              <article key={s.id} className="rounded-lg border border-line bg-surface p-4 shadow-sm">
+              <article key={s.id} className="rounded-lg border border-system-200 bg-white p-4 shadow-sm">
                 <div className="min-w-0">
-                  <p className="break-words text-[14px] font-bold leading-snug text-ink">{s.nombre}</p>
-                  <p className="mt-1 text-[11px] text-ink-3">
-                    Supervisor desde {formatearFechaSup(s.desde)}
+                  <p className="break-words text-[14px] font-bold leading-snug text-system-900">{s.nombre}</p>
+                  <p className="mt-1 text-[11px] text-system-500">
+                    {s.conRol ? `Supervisor desde ${formatearFechaSup(s.desde)}` : "Ya no tiene el rol"}
                   </p>
                 </div>
 
-                <dl className="mt-4 grid grid-cols-2 gap-3 border-t border-line pt-3">
+                <dl className="mt-4 grid grid-cols-2 gap-3 border-t border-system-200 pt-3">
                   <div>
-                    <dt className="text-[11px] text-ink-2">Campañas</dt>
-                    <dd className="mt-0.5 font-mono text-[15px] font-semibold tabular-nums text-ink">
+                    <dt className="text-[11px] text-system-600">Campañas</dt>
+                    <dd className="mt-0.5 font-mono text-[15px] font-semibold tabular-nums text-system-900">
                       {formatearNumero(s.campanasACargo)}
                     </dd>
                   </div>
                   <div>
-                    <dt className="text-[11px] text-ink-2">Aportes validados</dt>
-                    <dd className="mt-0.5 font-mono text-[15px] font-semibold tabular-nums text-ink">
-                      {formatearNumero(s.aportesValidados)}
+                    <dt className="text-[11px] text-system-600">Dictámenes</dt>
+                    <dd className="mt-0.5 font-mono text-[15px] font-semibold tabular-nums text-system-900">
+                      {formatearNumero(s.dictamenes)}
                     </dd>
                   </div>
                   <div>
-                    <dt className="text-[11px] text-ink-2">Acciones (30 días)</dt>
-                    <dd className="mt-0.5 font-mono text-[15px] font-semibold tabular-nums text-ink">
+                    <dt className="text-[11px] text-system-600">Acciones (30 días)</dt>
+                    <dd className="mt-0.5 font-mono text-[15px] font-semibold tabular-nums text-system-900">
                       {formatearNumero(s.accionesEnRango)}
                     </dd>
                   </div>
                   <div className="min-w-0">
-                    <dt className="text-[11px] text-ink-2">Última actividad</dt>
-                    <dd className="mt-0.5 break-words text-[12px] leading-snug text-ink">
+                    <dt className="text-[11px] text-system-600">Última actividad</dt>
+                    <dd className="mt-0.5 break-words text-[12px] leading-snug text-system-900">
                       {formatearFechaHoraSup(s.ultimaActividad)}
                     </dd>
                   </div>
@@ -105,43 +114,25 @@ export default async function SupervisoresPage({
             ))}
           </div>
 
-          <div className="hidden overflow-x-auto rounded-lg border border-line bg-surface p-5 shadow-sm md:block">
-            <table className="w-full min-w-[720px] text-left text-[13.5px]">
-              <thead className="border-b border-line font-mono text-[10px] uppercase tracking-[0.1em] text-ink-3">
-                <tr>
-                  <th className="pb-3 font-medium">Supervisor</th>
-                  <th className="pb-3 font-medium">Campañas</th>
-                  <th className="pb-3 font-medium">Aportes validados</th>
-                  <th className="pb-3 font-medium">Acciones</th>
-                  <th className="pb-3 font-medium">Última actividad</th>
-                  <th className="pb-3 text-right font-medium">Actividad</th>
-                </tr>
-              </thead>
-              <tbody>
-                {supervisores.map((s) => (
-                  <tr key={s.id} className="border-b border-line last:border-0">
-                    <td className="py-4">
-                      <p className="font-bold text-ink">{s.nombre}</p>
-                      <p className="font-mono text-[11px] text-ink-3">
-                        Supervisor desde {formatearFechaSup(s.desde)}
-                      </p>
-                    </td>
-                    <td className="font-mono tabular-nums">{s.campanasACargo}</td>
-                    <td className="font-mono tabular-nums">{formatearNumero(s.aportesValidados)}</td>
-                    <td className="font-mono tabular-nums">{s.accionesEnRango}</td>
-                    <td className="font-mono text-[11px] text-ink-3">
-                      {formatearFechaHoraSup(s.ultimaActividad)}
-                    </td>
-                    <td className="text-right">
-                      <EnlaceBoton href={`/usuarios/supervisores/${s.id}`}>
-                        Ver<span className="sr-only"> la actividad de {s.nombre}</span>
-                      </EnlaceBoton>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          {/* Escritorio: renglones como la vista de lista de Mis aportes (2026-11-25); toda la tarjeta abre su actividad. */}
+          <ListaDeRenglones etiqueta="Supervisores" soloEscritorio>
+            {supervisores.map((s) => (
+              <Renglon
+                key={s.id}
+                href={`/usuarios/supervisores/${s.id}`}
+                titulo={s.nombre}
+                detalles={[
+                  // Sin fecha de alta (rol dado fuera del panel), solo "Supervisor": "desde sin registrar" no se lee bien.
+                  s.conRol ? (s.desde ? `Supervisor desde ${formatearFechaSup(s.desde)}` : "Supervisor") : null,
+                  `${formatearNumero(s.campanasACargo)} ${s.campanasACargo === 1 ? "campaña" : "campañas"} a su cargo`,
+                  `${formatearNumero(s.dictamenes)} ${s.dictamenes === 1 ? "dictamen" : "dictámenes"}`,
+                  `${formatearNumero(s.accionesEnRango)} ${s.accionesEnRango === 1 ? "acción" : "acciones"} en 30 días`,
+                  `Última actividad: ${formatearFechaHoraSup(s.ultimaActividad)}`,
+                ]}
+                lateral={s.conRol ? null : <Tag tone="warn">Ya no tiene el rol</Tag>}
+              />
+            ))}
+          </ListaDeRenglones>
         </>
       )}
     </div>

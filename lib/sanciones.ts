@@ -1,26 +1,24 @@
 import { pool } from "@/lib/db";
 
 /*
- * Qué hace cada sanción (según el formulario del panel, /usuarios/[id]/sancion):
- *   - STRIKE: solo suma al contador; no bloquea.
+ * Qué hace cada sanción (según el formulario de sanción de la moderación, .../sanciones/[usuarioId] en /supervisar o /supervision):
+ *   - STRIKE: un aviso (en la interfaz, "Aviso"). No bloquea por sí mismo: según cuántos lleve la
+ *     cuenta, aplicarSancion agrega la suspensión o el baneo que toca (lib/usuarios/escala-de-avisos.ts).
  *   - SUSPENSION_TEMPORAL: bloquea la cuenta durante `dias` desde aplicada_en.
- *   - BANEO_DE_CAMPANA ("Baneo permanente" en la interfaz): bloquea la cuenta
- *     hasta que el SuperUsuario la restaure.
+ *   - BANEO_DE_CAMPANA ("Baneo inmediato" en el formulario, "Baneo" en las listas): bloquea la
+ *     cuenta hasta que el SuperUsuario la restaure y pone su correo en la lista negra.
  * Una cuenta bloqueada sí puede iniciar sesión y conserva sus sesiones, pero
  * getSessionUser devuelve null: ninguna ruta ni acción la deja pasar.
  * exigirUsuario() la manda a /cuenta-bloqueada, donde ve el motivo
  * (obtenerBloqueoDeLaSesion en lib/session.ts).
  */
 
-/** Los tres tipos que acepta aplicarSancion (TipoDeSancion en lib/usuarios/directorio.ts). */
-export const TIPOS_DE_SANCION: ReadonlySet<string> = new Set(["STRIKE", "SUSPENSION_TEMPORAL", "BANEO_DE_CAMPANA"]);
-
 /**
- * Al acumular este número de strikes, la cuenta se banea sola
- * (aplicarSancion). Los strikes no se borran nunca, así que si el
- * SuperUsuario restaura ese baneo, el siguiente strike vuelve a banear.
+ * Lo que quien modera aplica a mano (lib/moderacion/sancionar.ts): un aviso (STRIKE), que sigue la escala
+ * de avisos, una suspensión directa de 2 o 7 días (2026-10-16, a pedido del usuario; DIAS_DE_SUSPENSION)
+ * o un baneo inmediato.
  */
-export const STRIKES_PARA_BANEO = 3;
+export const TIPOS_DE_SANCION: ReadonlySet<string> = new Set(["STRIKE", "SUSPENSION_TEMPORAL", "BANEO_DE_CAMPANA"]);
 
 /**
  * Condición SQL: hay una sanción vigente que bloquea a `usuarios u`. Es la
@@ -98,7 +96,8 @@ export async function contarSanciones(usuarioId: number): Promise<HistorialDeSan
             COUNT(*) FILTER (WHERE tipo = 'SUSPENSION_TEMPORAL')::int AS suspensiones,
             COUNT(*) FILTER (WHERE tipo = 'STRIKE')::int AS strikes
      FROM sanciones
-     WHERE usuario_id = $1`,
+     -- Las anuladas por una apelación (2026-11-22) ya no son parte de su historial.
+     WHERE usuario_id = $1 AND anulada_en IS NULL`,
     [usuarioId]
   );
   return result.rows[0] ?? { total: 0, baneos: 0, suspensiones: 0, strikes: 0 };

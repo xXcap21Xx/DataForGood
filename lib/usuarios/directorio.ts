@@ -1,17 +1,47 @@
 // Directorio de usuarios del panel (/usuarios/**): búsqueda, ficha, estado de la cuenta y sanciones.
 // Ojo: estas consultas no verifican la sesión raíz; dependen del layout del panel (docs/README.md § 8).
 
+import { AVISOS_PARA_BANEO } from "@/lib/usuarios/escala-de-avisos";
 import { pool } from "@/lib/db";
+import { columnaDeRoles, condicionDeRol } from "@/lib/usuarios/tabla-roles";
+import { datosDeAvatar, type DatosDeAvatar } from "@/lib/usuarios/avatar-opciones";
 import {
+  CODIGO_DE_ROL,
+  ETIQUETA_SIN_PERMISO,
   nombreDeRolPrincipal,
   nombresDeRoles,
+  permisosDesde,
+  permisosRetiradosDesde,
   rolesVigentesDesde,
+  type PermisoDeUsuario,
   type RolAsignable,
 } from "@/lib/usuarios/rol-asignable";
 import type { TonoDeEtiqueta } from "@/lib/usuarios/supervisores";
 
-export type { RolAsignable } from "@/lib/usuarios/rol-asignable";
-export { CODIGO_DE_ROL, NOMBRE_DE_ROL, QUIEN_ASIGNA } from "@/lib/usuarios/rol-asignable";
+export type { PermisoDeUsuario, RolAsignable } from "@/lib/usuarios/rol-asignable";
+export { AL_QUITAR, CODIGO_DE_ROL, NOMBRE_DE_ROL, PERMISOS_DE_USUARIO, QUIEN_ASIGNA } from "@/lib/usuarios/rol-asignable";
+
+/**
+ * Filtro "sin rol" del directorio (2026-11-22): quienes perdieron un permiso del usuario común. Los demás
+ * valores de ?rol= son códigos de usuario_roles (lib/roles.ts).
+ */
+const FILTRO_SIN_PERMISO: Record<string, PermisoDeUsuario> = {
+  sin_creador: "CREADOR_DE_CAMPANAS",
+  sin_aportador: "APORTADOR",
+};
+
+/**
+ * Filtro por organización del directorio (2026-11-22, a pedido del usuario): `?organizacion=<nombre>` compara con
+ * usuarios.organizacion (ya viene con el nombre del catálogo, lib/usuarios/organizaciones.ts) sin importar
+ * mayúsculas ni espacios de más; este valor pide a quien no tiene ninguna.
+ */
+export const SIN_ORGANIZACION = "__ninguna";
+
+/** Filtro por especialidad (2026-11-29, a pedido del usuario): igual que el de organización, con usuarios.specialty. */
+export const SIN_ESPECIALIDAD = "__ninguna";
+
+/** Opciones de un filtro de texto del perfil: los valores que tiene al menos una cuenta, con cuántas, y cuántas no tienen. */
+export type OpcionesDelDirectorio = { opciones: { nombre: string; total: number }[]; sinDato: number };
 
 /* ── modelo ─────────────────────────────────────────────────────────────── */
 
@@ -26,8 +56,19 @@ export type FilaDeUsuario = {
   roles: string[];
   /** Aclaración bajo el rol, p. ej. "(y creador de campañas)". */
   rolDetalle?: string;
+  /** Los permisos del usuario común que le quitaron, como etiqueta ("Sin rol de creador"; 2026-11-22). */
+  rolesRetirados: string[];
+  /** La de su perfil (usuarios.organizacion); null si no tiene (2026-11-22). */
+  organizacion: string | null;
+  /** La de su perfil (usuarios.specialty); null si no tiene (2026-11-29). */
+  especialidad: string | null;
   estado: EstadoDeCuenta;
   strikes: number;
+  /**
+   * El ícono de su perfil (2026-11-26, a pedido del usuario: el directorio del SuperUsuario lo muestra): iniciales,
+   * ícono predefinido o foto, para components/ui/Avatar. Solo lo llena buscarUsuarios(); en las demás, iniciales.
+   */
+  avatar: DatosDeAvatar;
 };
 
 export type Usuario = FilaDeUsuario & {
@@ -39,6 +80,8 @@ export type Usuario = FilaDeUsuario & {
   aportesAceptados: number;
   /** Puede tener cero, uno o los dos roles delegados a la vez. */
   rolesVigentes: RolAsignable[];
+  /** Creador de campaña y aportador, si los conserva (toda cuenta los tiene hasta que se los quitan). */
+  permisos: PermisoDeUsuario[];
   rolDesde: Date | null;
   interesesDeclarados: { tema: string; campanas: number }[];
   historialDeStrikes: { motivo: string; fecha: Date; campana: string }[];
@@ -61,16 +104,41 @@ export type ReporteDeSancion = {
   };
 };
 
-export type TipoDeSancion = "STRIKE" | "BANEO_DE_CAMPANA" | "SUSPENSION_TEMPORAL";
+/** Lo que aplica quien modera: un aviso (STRIKE), una suspensión directa (2026-10-16) o un baneo inmediato. */
+export type TipoDeSancion = "STRIKE" | "SUSPENSION_TEMPORAL" | "BANEO_DE_CAMPANA";
 
-export type SancionActiva = {
+/** Una sanción de la lista de sanciones (/supervisar/sanciones y /supervision/sanciones), de la cuenta o de una campaña (ver listarSanciones). */
+export type RegistroDeSancion = {
+  /** Único en la lista: `s<id>` (tabla sanciones), `b<id>` (bitácora) o `cb<id>` (campana_baneados). */
   id: string;
+  /** Id en la tabla `sanciones`, para restaurarla; null en los baneos por campaña. */
+  sancionId: string | null;
   usuarioId: string;
   usuario: string;
-  desde: Date;
-  etiqueta: string;
-  tono: TonoDeEtiqueta;
+  tipo: "STRIKE" | "SUSPENSION" | "BANEO" | "BANEO_EN_CAMPANA";
+  /** Solo en la suspensión. */
+  dias?: number;
   motivo: string;
+  /** null: la sanción es de toda la cuenta. */
+  campana: { id: string; nombre: string } | null;
+  /** Aporte por el que se baneó en la campaña, si se sabe. */
+  aporteId: string | null;
+  /** Sanción de la cuenta aplicada al resolver reportes de una campaña (bandeja /reportes). */
+  porReportes: {
+    tipo: "campana" | "aporte";
+    campana: { id: string; nombre: string } | null;
+    aporteId: string | null;
+    reportes: number;
+  } | null;
+  /** Número del aviso (1, 2, 3...) en los STRIKE; la escala está en lib/usuarios/escala-de-avisos.ts. */
+  aviso?: number;
+  /** Quién la aplicó: "SuperUsuario", "Escala de avisos" o el creador de la campaña. */
+  quien: string;
+  fecha: Date;
+  /** Texto del estado: "Vigente", "Vigente hasta el…", "Restaurada el…", "Levantado el…". */
+  estado: string;
+  vigente: boolean;
+  restaurable: boolean;
 };
 
 /* ── etiquetas de presentación ──────────────────────────────────────────── */
@@ -81,7 +149,7 @@ export const ETIQUETA_DE_ESTADO: Record<
   { texto: string; tono: TonoDeEtiqueta }
 > = {
   ACTIVA: { texto: "Activo", tono: "ok" },
-  CON_STRIKES: { texto: "Con strikes", tono: "warn" },
+  CON_STRIKES: { texto: "Con avisos", tono: "warn" },
   SUSPENDIDA: { texto: "Suspendida", tono: "danger" },
   BANEADA: { texto: "Baneada", tono: "danger" },
 };
@@ -140,9 +208,13 @@ type FilaUsuarioDB = {
   apellidos: string;
   email: string;
   role: string[] | null;
+  organizacion: string | null;
+  specialty?: string | null;
   strikes: string | number;
   suspendida: boolean;
   baneada: boolean;
+  avatar?: string | null;
+  avatar_foto?: string | null;
 };
 
 /** Subconsulta agregada: una fila por usuario con sus sanciones resumidas. */
@@ -150,7 +222,7 @@ export const RESUMEN_DE_SANCIONES = `
   LEFT JOIN (
     SELECT
       usuario_id,
-      COUNT(*) FILTER (WHERE tipo = 'STRIKE') AS strikes,
+      COUNT(*) FILTER (WHERE tipo = 'STRIKE' AND anulada_en IS NULL) AS strikes, -- sin los anulados por apelación
       BOOL_OR(
         activa AND tipo = 'SUSPENSION_TEMPORAL'
         AND aplicada_en + (COALESCE(dias, 0) || ' days')::interval > NOW()
@@ -171,14 +243,19 @@ export function estadoDesdeSanciones(strikes: number, suspendida: boolean, banea
 function filaDesdeDB(row: FilaUsuarioDB): FilaDeUsuario {
   const roles = row.role ?? [];
   const strikes = Number(row.strikes ?? 0);
+  const nombre = `${row.nombre} ${row.apellidos}`.trim();
   return {
     id: String(row.id),
-    nombre: `${row.nombre} ${row.apellidos}`.trim(),
+    nombre,
     correo: row.email,
     rol: nombreDeRolPrincipal(roles),
     roles: nombresDeRoles(roles),
+    rolesRetirados: permisosRetiradosDesde(roles).map((p) => ETIQUETA_SIN_PERMISO[p]),
+    organizacion: row.organizacion?.trim() || null,
+    especialidad: row.specialty?.trim() || null,
     estado: estadoDesdeSanciones(strikes, Boolean(row.suspendida), Boolean(row.baneada)),
     strikes,
+    avatar: datosDeAvatar({ id: row.id, nombre, avatar: row.avatar, avatar_foto: row.avatar_foto }),
   };
 }
 
@@ -186,12 +263,19 @@ export async function buscarUsuarios(opciones: {
   q?: string;
   rol?: string;
   estado?: string;
+  /** Nombre de la organización, o SIN_ORGANIZACION (2026-11-22). */
+  organizacion?: string;
+  /** Nombre de la especialidad, o SIN_ESPECIALIDAD (2026-11-29). */
+  especialidad?: string;
   pagina?: number;
 }): Promise<{ filas: FilaDeUsuario[]; total: number; pagina: number }> {
   const pagina = Math.max(1, opciones.pagina ?? 1);
-  const q = (opciones.q ?? "").trim();
+  // Espacios repetidos a uno: "QA   REVISOR" busca lo mismo que "QA REVISOR".
+  const q = (opciones.q ?? "").trim().replace(/\s+/g, " ");
   const rol = (opciones.rol ?? "").trim();
   const estado = (opciones.estado ?? "").trim() as EstadoDeCuenta | "";
+  const organizacion = (opciones.organizacion ?? "").trim().replace(/\s+/g, " ");
+  const especialidad = (opciones.especialidad ?? "").trim().replace(/\s+/g, " ");
 
   // En una BD recién levantada `usuarios`/`sanciones` todavía no existen (las
   // crea bajo demanda el registro y el panel de sanciones): sin este
@@ -204,15 +288,33 @@ export async function buscarUsuarios(opciones: {
     if (q) {
       valores.push(`%${q}%`);
       const posicion = valores.length;
+      // También el nombre completo (2026-11-12): "QA REVISOR" no coincidía porque nombre ("QA") y
+      // apellidos ("REVISOR") se comparaban por separado.
       condiciones.push(
-        `(u.nombre ILIKE $${posicion} OR u.apellidos ILIKE $${posicion} OR u.email ILIKE $${posicion} OR CAST(u.id AS TEXT) = $${posicion + 1})`,
+        `(u.nombre ILIKE $${posicion} OR u.apellidos ILIKE $${posicion}
+          OR concat_ws(' ', NULLIF(btrim(u.nombre), ''), NULLIF(btrim(u.apellidos), '')) ILIKE $${posicion}
+          OR u.email ILIKE $${posicion} OR CAST(u.id AS TEXT) = $${posicion + 1})`,
       );
       valores.push(q);
     }
 
+    // Organización y especialidad (2026-11-29): el mismo filtro sobre su columna, sin mayúsculas ni espacios de más.
+    const filtrarPorTexto = (columna: "organizacion" | "specialty", valor: string, sinDato: string) => {
+      if (valor === sinDato) {
+        condiciones.push(`NULLIF(btrim(u.${columna}), '') IS NULL`);
+      } else if (valor) {
+        valores.push(valor);
+        condiciones.push(`lower(regexp_replace(btrim(u.${columna}), '\\s+', ' ', 'g')) = lower($${valores.length})`);
+      }
+    };
+    filtrarPorTexto("organizacion", organizacion, SIN_ORGANIZACION);
+    filtrarPorTexto("specialty", especialidad, SIN_ESPECIALIDAD);
+
     if (rol) {
-      valores.push(JSON.stringify([rol]));
-      condiciones.push(`u.role @> $${valores.length}::jsonb`);
+      const sinPermiso = FILTRO_SIN_PERMISO[rol];
+      valores.push(sinPermiso ? CODIGO_DE_ROL[sinPermiso] : rol);
+      const condicion = condicionDeRol("u", `$${valores.length}`);
+      condiciones.push(sinPermiso ? `NOT ${condicion}` : condicion);
     }
 
     const condicionDeEstado: Record<EstadoDeCuenta, string> = {
@@ -242,7 +344,7 @@ export async function buscarUsuarios(opciones: {
     const posicionOffset = valoresConPaginacion.length;
 
     const result = await pool.query<FilaUsuarioDB>(
-      `SELECT u.id, u.nombre, u.apellidos, u.email, u.role,
+      `SELECT u.id, u.nombre, u.apellidos, u.email, u.organizacion, u.specialty, u.avatar, u.avatar_foto, ${columnaDeRoles("u")},
               COALESCE(rs.strikes, 0) AS strikes,
               COALESCE(rs.suspendida, false) AS suspendida,
               COALESCE(rs.baneada, false) AS baneada
@@ -261,6 +363,49 @@ export async function buscarUsuarios(opciones: {
   }
 }
 
+/**
+ * Opciones de un filtro de texto del perfil en el directorio (organización desde el 2026-11-22, especialidad desde el
+ * 2026-11-29): los valores que tiene al menos una cuenta, con cuántas, de la A a la Z, y cuántas cuentas no tienen
+ * ninguno. Los del catálogo sin nadie no salen. `columna` es una constante del código, nunca del usuario.
+ */
+async function opcionesDelDirectorio(columna: "organizacion" | "specialty"): Promise<OpcionesDelDirectorio> {
+  try {
+    const { rows } = await pool.query<{ nombre: string | null; total: number }>(
+      `SELECT NULLIF(regexp_replace(btrim(${columna}), '\\s+', ' ', 'g'), '') AS nombre, COUNT(*)::int AS total
+         FROM usuarios
+        GROUP BY 1
+        ORDER BY lower(NULLIF(regexp_replace(btrim(${columna}), '\\s+', ' ', 'g'), '')) NULLS LAST`,
+    );
+    // Dos escrituras que solo difieren en mayúsculas cuentan juntas, con la primera que aparece.
+    const porClave = new Map<string, { nombre: string; total: number }>();
+    let sinDato = 0;
+    for (const fila of rows) {
+      if (!fila.nombre) {
+        sinDato += Number(fila.total);
+        continue;
+      }
+      const clave = fila.nombre.toLowerCase();
+      const actual = porClave.get(clave);
+      if (actual) actual.total += Number(fila.total);
+      else porClave.set(clave, { nombre: fila.nombre, total: Number(fila.total) });
+    }
+    return { opciones: [...porClave.values()], sinDato };
+  } catch (error) {
+    console.error(`Error listando ${columna} del directorio`, error);
+    return { opciones: [], sinDato: 0 };
+  }
+}
+
+/** Opciones del filtro por organización del directorio (2026-11-22). */
+export function organizacionesDelDirectorio(): Promise<OpcionesDelDirectorio> {
+  return opcionesDelDirectorio("organizacion");
+}
+
+/** Opciones del filtro por especialidad del directorio (2026-11-29, a pedido del usuario). */
+export function especialidadesDelDirectorio(): Promise<OpcionesDelDirectorio> {
+  return opcionesDelDirectorio("specialty");
+}
+
 export async function obtenerUsuario(id: string): Promise<Usuario | null> {
   const numericId = Number(id);
   if (!Number.isInteger(numericId)) return null;
@@ -275,7 +420,7 @@ export async function obtenerUsuario(id: string): Promise<Usuario | null> {
         created_at: string;
       }
     >(
-      `SELECT u.id, u.nombre, u.apellidos, u.email, u.role, u.state, u.city, u.specialty, u.intereses, u.created_at,
+      `SELECT u.id, u.nombre, u.apellidos, u.email, u.organizacion, ${columnaDeRoles("u")}, u.state, u.city, u.specialty, u.intereses, u.created_at,
               COALESCE(rs.strikes, 0) AS strikes,
               COALESCE(rs.suspendida, false) AS suspendida,
               COALESCE(rs.baneada, false) AS baneada
@@ -292,7 +437,7 @@ export async function obtenerUsuario(id: string): Promise<Usuario | null> {
     try {
       const strikesResult = await pool.query<{ detalle: string; aplicada_en: string }>(
         `SELECT detalle, aplicada_en FROM sanciones
-         WHERE usuario_id = $1 AND tipo = 'STRIKE'
+         WHERE usuario_id = $1 AND tipo = 'STRIKE' AND anulada_en IS NULL
          ORDER BY aplicada_en DESC`,
         [numericId],
       );
@@ -341,6 +486,7 @@ export async function obtenerUsuario(id: string): Promise<Usuario | null> {
       aportesEnviados,
       aportesAceptados,
       rolesVigentes: rolesVigentesDesde(row.role ?? []),
+      permisos: permisosDesde(row.role ?? []),
       rolDesde: null,
       interesesDeclarados: (row.intereses ?? []).map((tema) => ({ tema, campanas: 0 })),
       historialDeStrikes,
@@ -375,45 +521,227 @@ export async function obtenerReporteDeSancion(
 }
 
 /**
- * Solo SUSPENSION_TEMPORAL (sin vencer) y BANEO_DE_CAMPANA cuentan como
- * "restricción vigente" con botón Restaurar: un STRIKE por sí solo no
- * restringe nada, solo suma al contador (se ve en la ficha del usuario).
+ * La sanción de cuenta `s` (alias de `sanciones`) le toca al supervisor del parámetro `param` (p. ej. "$1"):
+ * está ligada a reportes de una campaña que supervisa, o la aplicó él (audit_log `sancion.aplicar`: al
+ * resolver reportes, directo desde "Sancionar a alguien" o al rechazar una campaña). Con el parámetro en
+ * NULL (SuperUsuario), todas. La usan listarSanciones (qué ve) y restaurarAcceso (qué puede restaurar).
  */
-export async function listarSancionesActivas(): Promise<SancionActiva[]> {
-  try {
-    const result = await pool.query<{
-      id: number;
-      tipo: string;
-      detalle: string;
-      dias: number | null;
-      aplicada_en: string;
-      nombre: string;
-      apellidos: string;
-      usuario_id: number;
-    }>(
-      `SELECT s.id, s.tipo, s.detalle, s.dias, s.aplicada_en, u.nombre, u.apellidos, u.id AS usuario_id
-       FROM sanciones s
-       JOIN usuarios u ON u.id = s.usuario_id
-       WHERE s.activa = true
-         AND s.tipo IN ('SUSPENSION_TEMPORAL', 'BANEO_DE_CAMPANA')
-         AND (
-           s.tipo <> 'SUSPENSION_TEMPORAL'
-           OR s.aplicada_en + (COALESCE(s.dias, 0) || ' days')::interval > NOW()
-         )
-       ORDER BY s.aplicada_en DESC`,
-    );
+export function sqlSancionDelSupervisor(s: string, param: string): string {
+  return `(${param}::int IS NULL OR EXISTS (
+           SELECT 1 FROM reportes r
+           JOIN campanas rc ON rc.id = r.campana_id
+           WHERE r.sancion_id = ${s}.id AND rc.supervisor_id = ${param}
+         ) OR EXISTS (
+           SELECT 1 FROM audit_log a
+           WHERE a.accion = 'sancion.aplicar' AND a.actor_tipo = 'usuario' AND a.actor_id = ${param}
+             AND a.objetivo_tipo = 'usuario' AND a.objetivo_id = ${s}.usuario_id::text
+             AND (a.detalle->>'avisoId' = ${s}.id::text OR a.detalle->'bloqueo'->>'sancionId' = ${s}.id::text)
+         ))`;
+}
 
-    return result.rows.map((row) => ({
-      id: String(row.id),
-      usuarioId: String(row.usuario_id),
-      usuario: `${row.nombre} ${row.apellidos}`.trim(),
-      desde: new Date(row.aplicada_en),
-      etiqueta: row.tipo === "BANEO_DE_CAMPANA" ? "Permanente" : `${row.dias ?? 0} días`,
-      tono: row.tipo === "BANEO_DE_CAMPANA" ? "danger" : "warn",
-      motivo: row.detalle,
-    }));
+/**
+ * Sanciones de los usuarios que siguen existiendo (2026-10-08), de la más reciente
+ * a la más vieja. Con `supervisorId`, incluye sanciones ligadas a reportes de sus campañas,
+ * baneos por campaña dentro de sus campañas supervisadas y todas las sanciones que aplicó ese supervisor
+ * (al resolver reportes o directo desde "Sancionar a alguien", 2026-11-12; se buscan en audit_log,
+ * `sancion.aplicar`). Vienen de dos lados:
+ *   - De la cuenta (tabla `sanciones`): avisos (STRIKE) y baneos que aplica el
+ *     moderador (SuperUsuario o supervisor) desde .../sanciones/[usuarioId], y la suspensión o el baneo que
+ *     trae cada aviso (escala de avisos). Si se dieron al confirmar reportes,
+ *     `porReportes` dice de qué campaña o aporte.
+ *   - Por campaña: el creador saca a alguien de su campaña por un aporte. El
+ *     historial sale de `campana.banear` en audit_log (la fila de
+ *     `campana_baneados` se borra al quitar el baneo); los baneos anteriores a
+ *     la bitácora salen de `campana_baneados`.
+ * Solo una suspensión o un baneo de cuenta vigentes se pueden restaurar desde
+ * aquí (`restaurable`). El baneo por campaña lo quita su creador.
+ */
+export async function listarSanciones(supervisorId?: number): Promise<RegistroDeSancion[]> {
+  try {
+    const [cuenta, campana] = await Promise.all([
+      pool.query<{
+        id: number;
+        tipo: string;
+        detalle: string;
+        dias: number | null;
+        aplicada_en: Date;
+        aplicada_por: string;
+        activa: boolean;
+        restaurada_en: Date | null;
+        anulada_en: Date | null;
+        usuario_id: number;
+        nombre: string;
+        apellidos: string;
+        aviso: number | null;
+        rep_tipo: "campana" | "aporte" | null;
+        rep_campana_id: number | null;
+        rep_campana: string | null;
+        rep_aporte_id: number | null;
+        reportes: number;
+      }>(
+        `SELECT s.id, s.tipo, s.detalle, s.dias, s.aplicada_en, s.aplicada_por, s.activa, s.restaurada_en, s.anulada_en,
+                u.id AS usuario_id, u.nombre, u.apellidos,
+                -- Los avisos anulados por una apelación no tienen número: la escala no los cuenta.
+                CASE WHEN s.tipo = 'STRIKE' AND s.anulada_en IS NULL
+                     THEN ROW_NUMBER() OVER (PARTITION BY s.usuario_id, s.tipo, (s.anulada_en IS NULL) ORDER BY s.aplicada_en, s.id)
+                END::int AS aviso,
+                rep.tipo AS rep_tipo, rep.campana_id AS rep_campana_id, c.name AS rep_campana,
+                rep.aporte_id AS rep_aporte_id, COALESCE(rep.n, 0)::int AS reportes
+         FROM sanciones s
+         JOIN usuarios u ON u.id = s.usuario_id
+         -- Los reportes que se confirmaron con esta sanción (bandeja /reportes): todos son del mismo caso.
+         LEFT JOIN LATERAL (
+           SELECT MIN(r.tipo) AS tipo, MIN(r.campana_id) AS campana_id, MIN(r.aporte_id) AS aporte_id, COUNT(*) AS n
+           FROM reportes r WHERE r.sancion_id = s.id
+           HAVING COUNT(*) > 0
+         ) rep ON true
+         LEFT JOIN campanas c ON c.id = rep.campana_id
+         WHERE ${sqlSancionDelSupervisor("s", "$1")}`,
+        [supervisorId ?? null],
+      ),
+      pool.query<{
+        clave: string;
+        fecha: Date;
+        motivo: string;
+        campana_id: number | null;
+        campana: string | null;
+        aporte_id: number | null;
+        quien: string | null;
+        levantado_en: Date | null;
+        usuario_id: number;
+        nombre: string;
+        apellidos: string;
+      }>(
+        `SELECT 'b' || a.id AS clave, a.created_at AS fecha, a.detalle->>'motivo' AS motivo,
+                c.id AS campana_id, c.name AS campana, (a.detalle->>'aporteId')::int AS aporte_id,
+                COALESCE(NULLIF(TRIM(q.nombre || ' ' || q.apellidos), ''), c.creator_name) AS quien,
+                (SELECT MIN(d.created_at) FROM audit_log d
+                  WHERE d.accion = 'campana.desbanear' AND d.objetivo_tipo = 'usuario'
+                    AND d.objetivo_id = a.objetivo_id AND d.detalle->>'campanaId' = a.detalle->>'campanaId'
+                    AND d.id > a.id) AS levantado_en,
+                u.id AS usuario_id, u.nombre, u.apellidos
+         FROM audit_log a
+         JOIN usuarios u ON a.objetivo_tipo = 'usuario' AND u.id::text = a.objetivo_id
+         LEFT JOIN campanas c ON c.id::text = a.detalle->>'campanaId'
+         LEFT JOIN usuarios q ON q.id = a.actor_id
+         WHERE a.accion = 'campana.banear'
+           AND ($1::int IS NULL OR c.supervisor_id = $1)
+         UNION ALL
+         SELECT 'cb' || b.id, b.created_at, b.motivo, c.id, c.name, NULL,
+                COALESCE(NULLIF(TRIM(q.nombre || ' ' || q.apellidos), ''), c.creator_name), NULL,
+                u.id, u.nombre, u.apellidos
+         FROM campana_baneados b
+         JOIN usuarios u ON u.id = b.usuario_id
+         JOIN campanas c ON c.id = b.campana_id
+         LEFT JOIN usuarios q ON q.id = b.baneado_por
+         WHERE ($1::int IS NULL OR c.supervisor_id = $1)
+           AND NOT EXISTS (
+           SELECT 1 FROM audit_log a
+           WHERE a.accion = 'campana.banear' AND a.objetivo_tipo = 'usuario'
+             AND a.objetivo_id = b.usuario_id::text AND a.detalle->>'campanaId' = b.campana_id::text
+         )`,
+        [supervisorId ?? null],
+      ),
+    ]);
+
+    const ahora = Date.now();
+    const registros: RegistroDeSancion[] = [
+      ...cuenta.rows.map((s): RegistroDeSancion => {
+        const usuario = `${s.nombre} ${s.apellidos}`.trim();
+        const base = {
+          id: `s${s.id}`,
+          sancionId: String(s.id),
+          usuarioId: String(s.usuario_id),
+          usuario,
+          motivo: s.detalle,
+          campana: null,
+          aporteId: null,
+          porReportes:
+            s.reportes > 0 && s.rep_tipo
+              ? {
+                  tipo: s.rep_tipo,
+                  campana:
+                    s.rep_campana_id && s.rep_campana ? { id: String(s.rep_campana_id), nombre: s.rep_campana } : null,
+                  aporteId: s.rep_aporte_id ? String(s.rep_aporte_id) : null,
+                  reportes: s.reportes,
+                }
+              : null,
+          // "Automático": la suspensión o el baneo que trajo un aviso (o el baneo de los 3 strikes de antes).
+          quien: s.aplicada_por === "Automático" ? "Escala de avisos" : s.aplicada_por,
+          fecha: s.aplicada_en,
+        };
+        // Anulada por una apelación aceptada (2026-11-22, lib/apelaciones): ya no cuenta ni se restaura.
+        if (s.anulada_en) {
+          return {
+            ...base,
+            tipo: s.tipo === "STRIKE" ? "STRIKE" : s.tipo === "SUSPENSION_TEMPORAL" ? "SUSPENSION" : "BANEO",
+            ...(s.tipo === "SUSPENSION_TEMPORAL" ? { dias: s.dias ?? 0 } : {}),
+            estado: `Anulada por apelación el ${formatearFecha(s.anulada_en)}`,
+            vigente: false,
+            restaurable: false,
+          };
+        }
+        if (s.tipo === "STRIKE") {
+          return {
+            ...base,
+            tipo: "STRIKE",
+            aviso: s.aviso ?? undefined,
+            estado: `Aviso ${s.aviso} de ${AVISOS_PARA_BANEO}`,
+            // Un aviso no bloquea por sí mismo: no cuenta entre las vigentes (lo que bloquea la cuenta).
+            vigente: false,
+            restaurable: false,
+          };
+        }
+        if (s.tipo === "SUSPENSION_TEMPORAL") {
+          const vence = new Date(s.aplicada_en.getTime() + (s.dias ?? 0) * 86_400_000);
+          const vigente = s.activa && vence.getTime() > ahora;
+          return {
+            ...base,
+            tipo: "SUSPENSION",
+            dias: s.dias ?? 0,
+            estado: !s.activa
+              ? `Restaurada${s.restaurada_en ? ` el ${formatearFecha(s.restaurada_en)}` : ""}`
+              : vigente
+                ? `Vigente hasta el ${formatearFecha(vence)}`
+                : `Venció el ${formatearFecha(vence)}`,
+            vigente,
+            restaurable: vigente,
+          };
+        }
+        return {
+          ...base,
+          tipo: "BANEO",
+          estado: s.activa
+            ? "Vigente"
+            : `Restaurado${s.restaurada_en ? ` el ${formatearFecha(s.restaurada_en)}` : ""}`,
+          vigente: s.activa,
+          restaurable: s.activa,
+        };
+      }),
+      ...campana.rows.map((b): RegistroDeSancion => {
+        const vigente = !b.levantado_en;
+        return {
+          id: b.clave,
+          sancionId: null,
+          usuarioId: String(b.usuario_id),
+          usuario: `${b.nombre} ${b.apellidos}`.trim(),
+          tipo: "BANEO_EN_CAMPANA",
+          motivo: b.motivo,
+          campana: b.campana_id && b.campana ? { id: String(b.campana_id), nombre: b.campana } : null,
+          aporteId: b.aporte_id ? String(b.aporte_id) : null,
+          porReportes: null,
+          quien: b.quien ? `${b.quien} (creador)` : "Creador de la campaña",
+          fecha: b.fecha,
+          estado: vigente ? "Vigente" : `Levantado el ${formatearFecha(b.levantado_en as Date)}`,
+          vigente,
+          restaurable: false,
+        };
+      }),
+    ];
+
+    return registros.sort((a, b) => b.fecha.getTime() - a.fecha.getTime());
   } catch (error) {
-    console.error("Error listando sanciones activas", error);
+    console.error("Error listando sanciones", error);
     return [];
   }
 }
